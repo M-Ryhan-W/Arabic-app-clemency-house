@@ -7,9 +7,20 @@ npm ci
 npx vite --config tests/design/vite.config.js
 ```
 
-Open http://127.0.0.1:4174 for the dashboard, add `?screen=signin` for authentication, or `?screen=recovery` for password recovery.
+Open http://127.0.0.1:4174 for the dashboard, add `?screen=signin` for authentication, or `?screen=recovery` for password recovery. Other options, which can be combined:
+
+- `role=teacher` or `role=admin` shows the teacher dashboard and moderation buttons
+- `unlock=1` unlocks the third lesson (new words)
+- `longquiz=1` makes the quiz long enough to run out of hearts
+- `fail=lesson_blocks,community_posts` makes those tables or functions return an error
 
 This explicit preview configuration replaces only the Supabase client. It makes no database writes and sends no authentication requests. Normal development and production builds do not use the fixture client. It is not an authentication bypass in the shipped app.
+
+## Design
+
+Screens are built from `src/components/ui.jsx` and `src/ui.css`; use those before adding new styles. Icons are bundled in `src/icons.json`. An icon that is not in that file is fetched over the network, so add it there.
+
+"Back" is decided in one place, `getBackAction()` in `src/App.jsx`. Header buttons, Android back and browser back all use it, so a new screen or dialog needs a case there.
 
 ## Regression checks
 

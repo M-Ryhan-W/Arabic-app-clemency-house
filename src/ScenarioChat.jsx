@@ -1,14 +1,18 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Icon } from "@iconify/react";
-import { MdArrowBackIosNew } from "react-icons/md";
-import { motion, AnimatePresence, useReducedMotion } from "motion/react";
+import { useReducedMotion } from "motion/react";
 import { Leapfrog } from 'ldrs/react';
-import DotLottieReact from './components/AccessibleLottie';
 import 'ldrs/react/Leapfrog.css';
-import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { VoiceRecorder } from '@independo/capacitor-voice-recorder';
 import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabaseClient';
+import { Button, Dialog, IconButton, IconTile, Loading, MicButton, Screen, ScreenHeader, SectionTitle, StatusMessage } from './components/ui';
+
+const LEVELS = [
+  { key: "easy", icon: "solar:leaf-bold", tone: "success", labelAr: "مبتدئ", label: "Starter", desc: "Slow, simple, everyday phrases" },
+  { key: "intermediate", icon: "solar:flame-bold", tone: "primary", labelAr: "متوسط", label: "Progressing", desc: "More natural, slightly longer replies" },
+  { key: "advanced", icon: "solar:bolt-bold", tone: "secondary", labelAr: "متقدم", label: "Advanced", desc: "Full-speed Arabic with rich vocabulary" },
+];
 
 const MAX_AUDIO_BASE64_LENGTH = 5 * 1024 * 1024;
 const SCENARIO_VOICE_POOL = [
@@ -212,6 +216,7 @@ export default function ScenarioChat({
   markScenarioCompletedForToday,
   onComplete,
   onExit,
+  backRef,
   supabase,
   triggerHaptic,
   triggerHeavyHaptic
@@ -294,6 +299,8 @@ export default function ScenarioChat({
   const audioContextRef = useRef(null);
   const analyserRef = useRef(null);
   const maxAudioLevelRef = useRef(0); // Track peak audio level during recording
+  const mountedRef = useRef(true);
+  const [micError, setMicError] = useState("");
   const speechFramesRef = useRef(0); // Count frames with significant audio (sustained speech detection)
 
 
@@ -324,15 +331,15 @@ export default function ScenarioChat({
   const speakAiAudio = async (text, onComplete) => {
     if (!text) return;
     try {
-      // If same audio is playing, restart from beginning
+      // Tapping the phrase that is playing pauses it
       if (scenarioAudioRef.current && playingAudioUrl === text) {
-        scenarioAudioRef.current.currentTime = 0;
-        scenarioAudioRef.current.play().catch(() => {});
-        setPlayingAudioUrl(text);
+        scenarioAudioRef.current.pause();
+        setPlayingAudioUrl(null);
         return;
       }
 
       const playAudio = (audioBase64) => {
+        if (!mountedRef.current) return;
         if (scenarioAudioRef.current) scenarioAudioRef.current.pause();
         const audio = new Audio(`data:audio/mp3;base64,${audioBase64}`);
         // Slow the AI's voice for lower difficulties so learners can follow.
@@ -467,6 +474,8 @@ export default function ScenarioChat({
       return;
     }
 
+    setMicError("");
+    const micBlocked = "Allow microphone access in your settings, then try again.";
     try {
       // Request microphone permission explicitly first.
       // On Capacitor (Android/iOS), getUserMedia alone doesn't reliably trigger
@@ -476,10 +485,12 @@ export default function ScenarioChat({
           const permission = await VoiceRecorder.requestAudioRecordingPermission();
           if (!permission?.value) {
             console.error("Microphone permission denied (native).");
+            setMicError(micBlocked);
             return;
           }
         } catch (e) {
           console.warn('Native mic permission request failed:', e);
+          setMicError(micBlocked);
           return;
         }
       } else {
@@ -487,6 +498,7 @@ export default function ScenarioChat({
           const permResult = await navigator.permissions.query({ name: 'microphone' });
           if (permResult.state === 'denied') {
             console.error("Microphone permission denied.");
+            setMicError(micBlocked);
             return;
           }
         } catch (permErr) {
@@ -546,6 +558,8 @@ export default function ScenarioChat({
         scenarioStreamRef.current = null;
         // Force Android back to media audio channel after mic release
         resetAudioRouteToMedia();
+        // The conversation was closed while recording
+        if (!mountedRef.current) return;
 
         // If no speech detected: peak too low OR not enough sustained audio frames
         // ~60 frames/sec via requestAnimationFrame, so 30 frames ≈ 0.5s of speech
@@ -605,6 +619,7 @@ export default function ScenarioChat({
       }, 1000);
     } catch (e) {
       console.error("Scenario recording error:", e);
+      setMicError(e?.name === "NotAllowedError" ? micBlocked : "The microphone couldn't start. Please try again.");
       setScenarioRecording(false);
     }
   }
@@ -934,14 +949,24 @@ export default function ScenarioChat({
     setScenarioLoading(false);
   }
 
-  // Local reset replaces the App.jsx reset
-  function resetScenarioChat() {
-    onExit();
+  // The header button, Android back and browser back all do the same thing.
+  function goBack() {
+    if (showExitConfirm) setShowExitConfirm(false);
+    else if (scenarioPhase !== "chat") onExit();
+    else if (helpData) setHelpData(null);
+    else setShowExitConfirm(true);
   }
+  const handleBack = () => { triggerHaptic(); goBack(); };
+  useEffect(() => {
+    backRef.current = goBack;
+  });
+  useEffect(() => () => { backRef.current = null; }, [backRef]);
 
   // Cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       try { if (scenarioCountdownRef.current) { clearInterval(scenarioCountdownRef.current); scenarioCountdownRef.current = null; } } catch (e) { }
       try {
         if (scenarioRecorderRef.current && scenarioRecorderRef.current.state !== 'inactive') {
@@ -993,26 +1018,6 @@ export default function ScenarioChat({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Android hardware back button — mirrors the top-left back button behavior
-  const scenarioPhaseRef = useRef(scenarioPhase);
-  scenarioPhaseRef.current = scenarioPhase;
-  useEffect(() => {
-    let handle = null;
-    const setup = async () => {
-      handle = await CapacitorApp.addListener('backButton', (ev) => {
-        ev.preventDefault?.();
-        const phase = scenarioPhaseRef.current;
-        if (phase === "chat") {
-          setShowExitConfirm(true);
-        } else {
-          resetScenarioChat();
-        }
-      });
-    };
-    setup();
-    return () => { if (handle) handle.remove(); };
-  }, []);
-
   // Auto-scroll chat
   useEffect(() => {
     if (scenarioChatEndRef.current && scenarioScrollPinned.current) {
@@ -1059,641 +1064,238 @@ export default function ScenarioChat({
     })();
   }, [scenarioEnded]);
 
-  if (scenarioPhase) {
-    // DIFFICULTY SELECTION
-    if (scenarioPhase === "difficulty") {
-      return (
-        <div className="scenario-screen min-h-[100dvh] bg-background text-foreground font-sans flex flex-col pt-12 relative overflow-hidden">
-          {/* Background atmosphere */}
-          <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[600px] h-[400px] opacity-[0.06] pointer-events-none" style={{ background: 'radial-gradient(ellipse, #E09F3E, transparent 70%)' }} />
-
-          <header className="px-6 pb-4 flex items-center gap-4 z-10">
-            <button onClick={() => { triggerHaptic(); resetScenarioChat(); }} className="w-11 h-11 rounded-full backdrop-blur border border-border/30 flex items-center justify-center active:scale-95 transition-transform" style={{ background: 'rgba(20,36,56,0.6)' }}>
-              <MdArrowBackIosNew className="text-foreground text-lg" />
-            </button>
-            <div className="flex-1 text-center">
-              <h1 className="text-lg font-bold" style={{ fontFamily: "var(--font-heading)" }}>Daily Scenario</h1>
-            </div>
-            <div className="w-11" />
-          </header>
-
-          <main className="flex-1 px-6 space-y-6 overflow-y-auto pb-12 relative z-10">
-            {/* Hero Banner */}
-            <section>
-              <div className="scenario-surface relative rounded-[2rem] border border-border/20 overflow-hidden p-6" style={{ background: 'linear-gradient(145deg, rgba(20,36,56,0.82), rgba(13,27,42,0.96))' }}>
-                <div className="relative z-10">
-                  <div className="flex items-center gap-2.5 mb-3">
-                    <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ background: 'rgba(224,159,62,0.1)', border: '1px solid rgba(224,159,62,0.15)' }}>
-                      <Icon icon="solar:chat-round-dots-bold" className="text-base" style={{ color: '#E09F3E' }} />
-                    </div>
-                    <span className="text-[10px] font-bold uppercase tracking-[0.2em]" style={{ color: 'rgba(224,159,62,0.7)' }}>Today's Scenario</span>
-                  </div>
-                  <h2 className="text-[1.7rem] font-bold mb-1.5 tracking-tight" style={{ fontFamily: "var(--font-heading)" }}>{scenarioData?.title}</h2>
-                  <p dir="rtl" className="text-lg font-bold" style={{ fontFamily: "var(--font-arabic)", color: 'rgba(224,159,62,0.8)' }}>{scenarioData?.titleAr}</p>
-                  <p className="mt-3 text-sm leading-relaxed text-muted-foreground/65 max-w-[22rem]">
-                    Pick a level and practise a short real-life Arabic conversation without the extra noise.
-                  </p>
-                </div>
-              </div>
-            </section>
-
-            {/* Difficulty cards */}
-            <section>
-              <h2 className="text-lg font-bold px-1" style={{ fontFamily: "var(--font-heading)" }}>Choose your level</h2>
-              <div className="space-y-3.5 pt-8">
-                {[
-                  { key: "easy", icon: "solar:leaf-bold", labelAr: "مبتدئ", label: "Starter", desc: "Simple, slow, everyday phrases", color: "#22c55e", colorRgb: "34,197,94" },
-                  { key: "intermediate", icon: "solar:flame-bold", labelAr: "متوسط", label: "Progressing", desc: "More natural, slightly longer responses", color: "#f59e0b", colorRgb: "245,158,11" },
-                  { key: "advanced", icon: "solar:bolt-bold", labelAr: "متقدم", label: "Advanced", desc: "Advanced Arabic, rich vocab", color: "#ef4444", colorRgb: "239,68,68" },
-                ].map((d, idx) => (
-                  <motion.button
-                    key={d.key}
-                    initial={{ opacity: 0, y: 24 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.4, delay: 0.15 + idx * 0.1, ease: [0.25, 0.46, 0.45, 0.94] }}
-                    className="difficulty-card w-full relative overflow-hidden rounded-[1.5rem] border shadow-lg active:scale-[0.97] transition-transform text-left"
-                    style={{ borderColor: `rgba(${d.colorRgb},0.15)`, background: `linear-gradient(145deg, rgba(${d.colorRgb},0.06), rgba(13,27,42,0.95))` }}
-                    onClick={() => { triggerHaptic(); startScenarioChat(d.key); }}
-                  >
-                    <div className="p-5">
-                      <div className="flex items-start gap-3.5">
-                        <div className="w-12 h-12 rounded-[1.1rem] flex items-center justify-center flex-shrink-0" style={{ background: `rgba(${d.colorRgb},0.08)`, border: `1px solid rgba(${d.colorRgb},0.12)` }}>
-                          <Icon icon={d.icon} className="text-[1.65rem]" style={{ color: d.color }} />
-                        </div>
-                        <div className="flex-1 min-w-0 pt-0.5">
-                          <div className="flex items-center gap-2.5 mb-1">
-                            <h3 className="font-bold text-[15px] tracking-tight" style={{ fontFamily: "var(--font-heading)" }}>{d.label}</h3>
-                            <span dir="rtl" className="text-[13px] font-semibold" style={{ fontFamily: "var(--font-arabic)", color: `rgba(${d.colorRgb},0.8)` }}>{d.labelAr}</span>
-                          </div>
-                          <p className="text-xs text-muted-foreground/55 leading-relaxed">{d.desc}</p>
-                        </div>
-                      </div>
-                    </div>
-                  </motion.button>
-                ))}
-              </div>
-            </section>
-          </main>
-        </div>
-      );
-    }
-
-    // BRIEFING SCREEN
-    if (scenarioPhase === "briefing") {
-      const words = scenarioData?.id ? (scenarioVocab[scenarioData.id] || []) : [];
-      const userSetting = scenarioData?.id ? (scenarioContext[scenarioData.id] || scenarioData?.setting) : scenarioData?.setting;
-
-      return (
-        <div className="scenario-screen h-[100dvh] bg-background text-foreground font-sans relative flex flex-col pt-12 overflow-hidden">
-          {/* Atmospheric background */}
-          <div className="absolute top-[10%] left-1/2 -translate-x-1/2 w-[500px] h-[400px] opacity-[0.05] pointer-events-none" style={{ background: 'radial-gradient(ellipse, #E09F3E, transparent 70%)' }} />
-
-          <header className="px-6 pb-4 flex items-center justify-between z-10 w-full flex-shrink-0">
-            <button onClick={() => { triggerHaptic(); resetScenarioChat(); }} className="w-11 h-11 rounded-full backdrop-blur border border-border/30 flex items-center justify-center active:scale-95 transition-transform" style={{ background: 'rgba(20,36,56,0.6)' }}>
-              <MdArrowBackIosNew className="text-foreground text-lg" />
-            </button>
-            {scenarioLoading ? (
-              <div className="rounded-full px-4 py-2 border border-border/30 flex flex-row items-center gap-2.5" style={{ background: 'rgba(20,36,56,0.6)', backdropFilter: 'blur(12px)' }}>
-                <Leapfrog size="20" speed="2.5" color="var(--primary)" />
-                <span className="text-muted-foreground/70 text-[10px] font-bold uppercase tracking-[0.2em]">Connecting</span>
-              </div>
-            ) : (
-              <div className="rounded-full px-4 py-2 border flex flex-row items-center gap-2" style={{ background: 'rgba(34,197,94,0.06)', borderColor: 'rgba(34,197,94,0.15)', backdropFilter: 'blur(12px)' }}>
-                <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-                <span className="text-green-400 text-[10px] font-bold uppercase tracking-[0.2em]">Ready</span>
-              </div>
-            )}
-          </header>
-
-          <div className="flex-1 overflow-y-auto px-6 pb-4 z-10 space-y-5">
-            {/* Hero */}
-            <div className="flex flex-col items-center justify-center text-center pt-3 pb-1">
-              <div className="w-[4.5rem] h-[4.5rem] mb-4 rounded-[1.5rem] border border-border/20 flex items-center justify-center text-[2rem]" style={{ background: 'linear-gradient(145deg, rgba(224,159,62,0.1), rgba(20,36,56,0.92))' }}>
-                {scenarioData?.emoji}
-              </div>
-              <h1 className="text-[1.55rem] font-bold mb-1.5 tracking-tight" style={{ fontFamily: "var(--font-heading)" }}>{scenarioData?.title}</h1>
-              <p dir="rtl" className="text-base font-bold" style={{ fontFamily: "var(--font-arabic)", color: 'rgba(224,159,62,0.7)' }}>{scenarioData?.titleAr}</p>
-            </div>
-
-            {/* Situation card */}
-            <div className="scenario-surface relative rounded-2xl p-5 border border-border/20 overflow-hidden" style={{ background: 'linear-gradient(145deg, rgba(20,36,56,0.7), rgba(13,27,42,0.9))' }}>
-              <div className="flex items-center gap-3 mb-3.5">
-                <div className="w-9 h-9 rounded-xl flex items-center justify-center" style={{ background: 'rgba(229,107,111,0.08)', border: '1px solid rgba(229,107,111,0.12)' }}>
-                  <Icon icon="solar:info-square-bold" className="text-xl" style={{ color: '#E56B6F' }} />
-                </div>
-                <h3 className="text-base font-bold tracking-tight" style={{ fontFamily: "var(--font-heading)" }}>Situation Overview</h3>
-              </div>
-              <p className="text-muted-foreground/70 leading-[1.7] text-[13px]">{userSetting || "Get ready to practice your Arabic in this real-life scenario."}</p>
-            </div>
-
-            {/* Useful words — compact grid */}
-            {words.length > 0 && (
-              <div className="scenario-surface relative rounded-2xl p-5 border border-border/20 overflow-hidden" style={{ background: 'linear-gradient(145deg, rgba(20,36,56,0.7), rgba(13,27,42,0.9))' }}>
-                <div className="flex items-center gap-3 mb-4">
-                  <div className="w-9 h-9 rounded-xl flex items-center justify-center" style={{ background: 'rgba(224,159,62,0.08)', border: '1px solid rgba(224,159,62,0.12)' }}>
-                    <Icon icon="solar:book-bookmark-bold" className="text-xl" style={{ color: '#E09F3E' }} />
-                  </div>
-                  <h3 className="text-base font-bold tracking-tight" style={{ fontFamily: "var(--font-heading)" }}>
-                    Useful Words <span className="text-xs font-medium text-muted-foreground/70">- (click to hear)</span>
-                  </h3>
-                </div>
-                <div className="grid grid-cols-3 gap-2.5">
-                  {words.map((w, idx) => (
-                    <button
-                      key={idx}
-                      className="word-grid-item rounded-xl p-3 flex flex-col items-center justify-center text-center gap-1.5 active:scale-95 transition-all w-full"
-                      style={{ animationDelay: `${idx * 0.05}s`, background: 'rgba(13,27,42,0.6)', border: '1px solid rgba(42,59,84,0.3)' }}
-                      onClick={() => { triggerHaptic(); speakAiAudio(w.ar); }}
-                    >
-                      <span dir="rtl" className="text-base font-bold text-foreground" style={{ fontFamily: "var(--font-arabic)" }}>{w.ar}</span>
-                      <span className="text-[10px] text-muted-foreground/50 font-medium tracking-wide">{w.en}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Fixed bottom button */}
-          <div className="px-6 pb-17 pt-4 z-10 w-full flex-shrink-0" style={{ background: 'linear-gradient(to top, var(--background) 60%, transparent)' }}>
-            <button
-              disabled={scenarioLoading}
-              onClick={() => {
-                triggerHaptic();
-                markScenarioCompletedForToday?.();
-                setScenarioPhase("chat");
-                if (scenarioMessages.length > 0) {
-                  setTimeout(() => speakAiAudio(scenarioMessages[0].text), 300);
-                }
-              }}
-              className="w-full h-14 rounded-2xl font-bold text-sm uppercase tracking-[0.15em] flex items-center justify-center gap-3 transition-all active:scale-[0.97] relative overflow-hidden"
-              style={{
-                background: scenarioLoading ? 'rgba(27,42,65,0.8)' : 'linear-gradient(135deg, #E09F3E, #D4922F)',
-                color: scenarioLoading ? 'var(--muted-foreground)' : 'var(--primary-foreground)',
-                boxShadow: scenarioLoading ? 'none' : '0 8px 32px rgba(224,159,62,0.2), inset 0 1px 0 rgba(255,255,255,0.12)',
-              }}
-            >
-              {scenarioLoading ? (
-                <>
-                  <Leapfrog size="22" speed="2.5" color="currentColor" />
-                  <span>Preparing...</span>
-                </>
-              ) : (
-                <>
-                  <Icon icon="solar:play-bold" className="text-xl" />
-                  <span>Start Conversation</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    // CHAT SCREEN
-    if (scenarioPhase === "chat") {
-      const lastAi = [...scenarioMessages].reverse().find(m => m.role === 'ai');
-      return (
-        <div className="scenario-screen bg-background text-foreground font-sans flex flex-col h-[100dvh] overflow-hidden relative">
-
-          {/* Exit Confirmation Modal */}
-          {showExitConfirm && (
-            <div className="fixed inset-0 z-[9999] bg-black/60 flex items-center justify-center p-6" onClick={() => setShowExitConfirm(false)}>
-              <div className="bg-card rounded-3xl p-6 max-w-sm w-full border border-border shadow-2xl" onClick={(e) => e.stopPropagation()}>
-                <h3 className="font-heading text-lg font-bold mb-2">Leave conversation?</h3>
-                <p className="text-xs text-destructive/80 font-medium mb-5">You won't be able to redo this scenario again today.</p>
-                <div className="flex gap-3">
-                  <button
-                    className="flex-1 py-3 rounded-xl border border-border font-bold text-sm text-foreground bg-muted active:scale-[0.97] transition-all"
-                    onClick={() => { triggerHaptic(); setShowExitConfirm(false); }}
-                  >
-                    Stay
-                  </button>
-                  <button
-                    className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-destructive active:scale-[0.97] transition-all"
-                    onClick={() => { triggerHaptic(); setShowExitConfirm(false); resetScenarioChat(); }}
-                  >
-                    Leave
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Header */}
-          <header className="px-5 pt-12 pb-4 flex items-center gap-3 bg-background z-10 flex-shrink-0 shadow-sm">
-            <button onClick={() => { triggerHaptic(); setShowExitConfirm(true); }} className="w-10 h-10 rounded-full bg-card/80 border border-border/50 flex items-center justify-center active:scale-95 transition-transform">
-              <MdArrowBackIosNew className="text-foreground" />
-            </button>
-            <div className="flex-1 flex items-center gap-2">
-              <span className="text-xl">{scenarioData?.emoji}</span>
-              <h1 className="font-heading text-base font-bold">{scenarioData?.title}</h1>
-            </div>
-          </header>
-
-          {/* Messages Area */}
-          <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 z-0"
-            onScroll={event => {
-              const el = event.currentTarget;
-              scenarioScrollPinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-            }}>
-            {scenarioMessages.map((msg, i) => (
-              <motion.div
-                key={i}
-                initial={{ opacity: 0, y: 16, scale: 0.95 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ duration: 0.3, ease: "easeOut" }}
-                className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
-              >
-                {/* AI avatar */}
-                {msg.role === 'ai' && (
-                  <div className="w-8 h-8 rounded-full bg-secondary/10 border border-border/50 flex items-center justify-center flex-shrink-0 mr-2 mt-1">
-                    <span className="text-sm">{scenarioData?.emoji || '🗣'}</span>
-                  </div>
-                )}
-                <div
-                  className={`shadow-sm ${msg.role === 'user'
-                    ? 'bg-primary text-primary-foreground'
-                    : 'bg-card border border-border/50'
-                  }`}
-                  style={{
-                    maxWidth: '80%',
-                    padding: '0.875rem 1rem',
-                    borderRadius: msg.role === 'user' ? '1.25rem 1.25rem 0.25rem 1.25rem' : '1.25rem 1.25rem 1.25rem 0.25rem',
-                  }}
-                >
-                  <div dir="rtl" className={`text-lg leading-relaxed font-semibold ${msg.role === 'user' ? '' : ''}`} style={{ fontFamily: "var(--font-arabic)" }}>
-                    {msg.text}
-                  </div>
-                  {msg.role === 'ai' && (
-                    <div className="flex items-center gap-2 mt-2.5 pt-2.5 border-t border-border/30">
-                      {msg.isTranslationVisible && msg.translation ? (
-                        <p className="text-xs text-muted-foreground italic flex-1 leading-normal">{msg.translation}</p>
-                      ) : msg.isTranslationVisible && !msg.translation ? (
-                        <p className="text-xs text-muted-foreground italic flex-1 leading-normal animate-pulse">Translating...</p>
-                      ) : (
-                        <button
-                          onClick={async () => {
-                            triggerHaptic();
-                            // Show loading state immediately
-                            setScenarioMessages(prev => prev.map((m, idx) => idx === i ? { ...m, isTranslationVisible: true } : m));
-                            // If already translated, no need to fetch
-                            if (msg.translation) return;
-                            try {
-                              const { data } = await supabase.functions.invoke("scenario-chat", {
-                                body: { action: "translate", text: msg.text },
-                              });
-                              const translation = typeof data === 'string' ? JSON.parse(data).translation : data?.translation;
-                              setScenarioMessages(prev => prev.map((m, idx) => idx === i ? { ...m, translation: translation || "Translation unavailable" } : m));
-                            } catch {
-                              setScenarioMessages(prev => prev.map((m, idx) => idx === i ? { ...m, translation: "Translation unavailable" } : m));
-                            }
-                          }}
-                          className="text-[11px] text-primary/80 font-bold flex-1 text-left py-1 active:opacity-70 transition-opacity flex items-center gap-1.5"
-                        >
-                          <Icon icon="solar:translation-bold" className="text-sm" />
-                          Translate
-                        </button>
-                      )}
-
-                      <button
-                        onClick={() => { triggerHaptic(); speakAiAudio(msg.text); }}
-                        className={`w-9 h-9 rounded-full flex items-center justify-center active:scale-95 transition-all flex-shrink-0 ${
-                          playingAudioUrl === msg.text ? "bg-primary/20 text-primary" : "bg-muted/80 text-muted-foreground"
-                        }`}
-                      >
-                        <Icon
-                          icon={playingAudioUrl === msg.text ? "solar:pause-bold" : "solar:volume-loud-bold"}
-                          className="text-lg"
-                        />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </motion.div>
-            ))}
-
-            {/* Streaming AI reply — smooth typewriter effect */}
-            {displayedStreamText && (
-              <motion.div
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="flex justify-start"
-              >
-                <div
-                  className="bg-card border border-border/50 shadow-sm"
-                  style={{
-                    maxWidth: '85%',
-                    padding: '1rem',
-                    borderRadius: '1.5rem 1.5rem 1.5rem 0.25rem',
-                  }}
-                >
-                  <div dir="rtl" className="text-lg leading-relaxed font-semibold" style={{ fontFamily: "var(--font-arabic)" }}>
-                    {displayedStreamText}
-                    <span className="inline-block w-0.5 h-5 bg-primary ml-1 animate-pulse align-text-bottom" />
-                  </div>
-                </div>
-              </motion.div>
-            )}
-
-            {scenarioLoading && !displayedStreamText && (
-              <motion.div
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="flex justify-start"
-              >
-                <div className="bg-card border border-border/50 shadow-sm flex items-center gap-2" style={{ padding: '0.875rem 1.25rem', borderRadius: '1.25rem 1.25rem 1.25rem 0.25rem' }}>
-                  <Leapfrog size="22" speed="2.5" color="var(--primary)" />
-                </div>
-              </motion.div>
-            )}
-            <div ref={scenarioChatEndRef} />
-          </div>
-
-          {/* Bottom Panel */}
-          <div className="bg-card border-t border-border/50 rounded-t-3xl shadow-[0_-10px_40px_rgba(0,0,0,0.05)] flex-shrink-0 flex flex-col relative z-20 pb-safe">
-
-            {/* Expandable panels above buttons — help OR recording */}
-            <AnimatePresence>
-              {(helpLoading || helpData) && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: "auto", opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{ duration: 0.25 }}
-                  className="overflow-hidden"
-                >
-                  <div className="px-5 pt-4 pb-2 max-h-[35vh] overflow-y-auto scrollbar-hide">
-                    {helpLoading && (
-                      <div className="w-full flex items-center justify-center gap-3 p-4 rounded-2xl bg-violet-500/10">
-                        <Leapfrog size="20" speed="2.5" color="#8b5cf6" />
-                        <span className="text-sm text-violet-500 font-bold">Thinking...</span>
-                      </div>
-                    )}
-
-                    {helpData && (
-                      <div className="bg-gradient-to-br from-violet-500/5 to-indigo-500/5 border border-violet-500/20 rounded-2xl p-4 shadow-sm space-y-3">
-                        <div className="flex items-center gap-2 mb-1">
-                          <Icon icon="solar:magic-stick-3-bold" className="text-violet-500 text-base" />
-                          <span className="text-xs font-bold uppercase tracking-widest text-violet-500">AI Assistant</span>
-                          <button
-                            onClick={() => { triggerHaptic(); setHelpData(null); }}
-                            className="ml-auto w-7 h-7 rounded-full bg-muted/50 flex items-center justify-center active:scale-95 transition-transform"
-                          >
-                            <Icon icon="solar:close-circle-bold" className="text-muted-foreground text-base" />
-                          </button>
-                        </div>
-                        <p className="text-sm text-foreground leading-relaxed">
-                          {helpData.explanation}
-                        </p>
-
-                        {helpData.suggestedResponse && (
-                          <div className="bg-card border border-violet-500/15 rounded-xl p-3">
-                            <div className="flex items-center justify-between mb-2">
-                              <span className="text-[10px] uppercase tracking-widest font-bold text-muted-foreground">Try saying</span>
-                              <button
-                                onClick={() => { triggerHaptic(); speakAiAudio(helpData.suggestedResponse); }}
-                                className="w-8 h-8 rounded-full flex items-center justify-center bg-violet-500/10 text-violet-500 active:scale-95 transition-transform"
-                              >
-                                <Icon icon="solar:volume-loud-bold" className="text-lg" />
-                              </button>
-                            </div>
-                            <div dir="rtl" className="text-xl leading-relaxed font-bold text-violet-600 dark:text-violet-400 text-right" style={{ fontFamily: "var(--font-arabic)" }}>
-                              {helpData.suggestedResponse}
-                            </div>
-                            {helpData.suggestedResponseTranslation && (
-                              <p className="text-sm text-muted-foreground italic mt-1">{helpData.suggestedResponseTranslation}</p>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            <AnimatePresence>
-              {scenarioRecording && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: "auto", opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{ duration: 0.25 }}
-                  className="overflow-hidden"
-                >
-                  <div className="px-5 pt-4 pb-2">
-                    <div className="bg-red-500/5 border border-red-500/20 rounded-2xl p-4 space-y-2">
-                      <div className="flex items-center gap-2">
-                        <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
-                        <span className="text-xs font-bold uppercase tracking-widest text-red-400">Recording</span>
-                      </div>
-                      <p className="text-sm text-muted-foreground">Tap stop when you're done.</p>
-                    </div>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Button Row — always in place */}
-            <div className="px-6 pb-14 pt-4 bg-card">
-              {scenarioEnded ? (
-                <button
-                  onClick={() => {
-                    triggerHaptic();
-                    setScenarioPhase("summary");
-                    if (onComplete) onComplete();
-                  }}
-                  className="w-full h-14 rounded-2xl font-bold text-sm uppercase tracking-widest text-white flex items-center justify-center gap-3 active:scale-[0.97] transition-all shadow-[0_8px_30px_rgba(34,197,94,0.3)] bg-gradient-to-r from-green-500 to-emerald-500"
-                >
-                  <span>Finish & Review</span>
-                  <Icon icon="solar:check-circle-bold" className="text-xl" />
-                </button>
-              ) : (
-                <div className="flex items-center justify-center gap-12">
-                  {/* AI Help Button — always visible when applicable */}
-                  <AnimatePresence>
-                    {!scenarioLoading && lastAi && !scenarioEnded && !scenarioRecording && (
-                      <motion.button
-                        initial={{ opacity: 0, scale: 0.5, filter: "blur(6px)" }}
-                        animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-                        exit={{ opacity: 0, scale: 0.5, filter: "blur(6px)" }}
-                        transition={{ type: "spring", stiffness: 350, damping: 25 }}
-                        onClick={() => {
-                          triggerHaptic();
-                          if (helpData) { setHelpData(null); } else { requestHelp(); }
-                        }}
-                        disabled={helpLoading}
-                        className={`w-14 h-14 rounded-2xl flex items-center justify-center transition-colors active:scale-95 border ${
-                          helpData
-                            ? 'bg-violet-500/15 border-violet-500/30 text-violet-500'
-                            : helpLoading
-                              ? 'bg-violet-500/10 border-violet-500/20 text-violet-400'
-                              : 'bg-gradient-to-br from-violet-500/10 to-indigo-500/10 border-violet-500/20 text-violet-500'
-                        }`}
-                      >
-                        {helpLoading ? (
-                          <Leapfrog size="18" speed="2.5" color="#8b5cf6" />
-                        ) : (
-                          <Icon icon="solar:magic-stick-3-bold" className="text-2xl" />
-                        )}
-                      </motion.button>
-                    )}
-                  </AnimatePresence>
-
-                  {/* Mic / Stop Button — always in same position */}
-                  <div style={{ position: 'relative', width: 96, height: 96, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    {scenarioRecording && (
-                      <svg
-                        width="96"
-                        height="96"
-                        viewBox="0 0 96 96"
-                        aria-hidden="true"
-                        style={{ position: 'absolute', inset: 0, transform: 'rotate(-90deg)', pointerEvents: 'none' }}
-                      >
-                        <circle cx="48" cy="48" r="44" fill="none" stroke="rgba(139,92,246,0.16)" strokeWidth="4" />
-                        <circle
-                          cx="48"
-                          cy="48"
-                          r="44"
-                          fill="none"
-                          stroke="#8b5cf6"
-                          strokeWidth="4"
-                          strokeLinecap="round"
-                          strokeDasharray="276.46"
-                          strokeDashoffset="276.46"
-                          style={{ animation: 'scenarioRingProgress 20s linear forwards' }}
-                        />
-                      </svg>
-                    )}
-                    <button
-                      onClick={() => {
-                        if (scenarioRecording) {
-                          stopScenarioRecording();
-                        } else if (!scenarioLoading) {
-                          startScenarioRecording();
-                        }
-                      }}
-                      disabled={scenarioLoading}
-                      className={`w-[4.5rem] h-[4.5rem] rounded-full flex items-center justify-center shadow-lg transition-all duration-200 text-white select-none ${scenarioRecording
-                          ? 'bg-red-500 scale-110 shadow-[0_0_30px_rgba(239,68,68,0.4)]'
-                          : scenarioLoading
-                            ? 'bg-muted text-muted-foreground'
-                            : 'bg-primary active:scale-95 shadow-[0_4px_20px_rgba(224,159,62,0.3)]'
-                        }`}
-                      style={
-                        !scenarioRecording && !scenarioLoading && lastAi && !playingAudioUrl
-                          ? { animation: 'scenarioMicPrompt 1.4s ease-in-out infinite' }
-                          : undefined
-                      }
-                    >
-                      {scenarioLoading ? (
-                        <Leapfrog size="24" speed="2.5" color="var(--muted-foreground)" />
-                      ) : (
-                        <Icon
-                          icon={scenarioRecording ? "solar:stop-bold" : "solar:microphone-bold"}
-                          className="text-3xl"
-                        />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-          </div>
-        </div>
-      );
-    }
-
-    // SUMMARY SCREEN
-    if (scenarioPhase === "summary") {
-      const elapsedSec = scenarioFinalElapsed ?? (scenarioStartTimeRef.current ? Math.floor((Date.now() - scenarioStartTimeRef.current) / 1000) : 0);
-      const mins = Math.floor(elapsedSec / 60);
-      const secs = elapsedSec % 60;
-
-      return (
-        <div className="scenario-screen min-h-[100dvh] bg-background text-foreground font-sans relative" style={{ background: 'linear-gradient(180deg, rgba(34,197,94,0.1) 0%, var(--background) 50%)' }}>
-
-          <div className="absolute top-10 left-0 w-full flex justify-center pointer-events-none z-0">
-            <DotLottieReact src="/animations/done.lottie" loop autoplay style={{ width: 180, height: 180, opacity: 0.15 }} />
-          </div>
-
-          <main className="px-6 pt-16 pb-12 space-y-8 z-10 relative animate-in fade-in slide-in-from-bottom-8 duration-700">
-            <div className="text-center pt-8">
-              <div className="text-8xl mb-6 relative inline-block">
-                <div className="absolute inset-0 bg-green-500/20 blur-3xl rounded-full scale-150 -z-10" />
-                🎉
-              </div>
-              <h1 className="font-heading text-4xl font-bold mb-3 text-foreground">Complete!</h1>
-              <p className="text-muted-foreground text-lg mb-4">Great job practicing your Arabic!</p>
-
-              <div className="inline-flex items-center gap-3 bg-card border border-border/50 px-5 py-2.5 rounded-full shadow-sm">
-                <span className="text-xl">{scenarioData?.emoji}</span>
-                <span className="text-base font-bold">{scenarioData?.title}</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="bg-card border border-border/50 rounded-3xl p-5 shadow-sm flex flex-col items-center justify-center">
-                <Icon icon="solar:chat-round-line-bold" className="text-3xl text-primary mb-2" />
-                <span className="text-2xl font-bold">{scenarioTurnCount}</span>
-                <span className="text-xs text-muted-foreground font-bold uppercase tracking-wider">Turns Taken</span>
-              </div>
-              <div className="bg-card border border-border/50 rounded-3xl p-5 shadow-sm flex flex-col items-center justify-center">
-                <Icon icon="solar:clock-circle-bold" className="text-3xl text-secondary mb-2" />
-                <span className="text-2xl font-bold">{mins > 0 ? `${mins}m ` : ''}{secs}s</span>
-                <span className="text-xs text-muted-foreground font-bold uppercase tracking-wider">Time Spent</span>
-              </div>
-            </div>
-
-            {(scenarioKeyPhrasesLoading || scenarioKeyPhrases.length > 0) && (
-              <section className="bg-card/40 border border-border/50 rounded-3xl p-6">
-                <div className="flex items-center gap-3 mb-5">
-                  <div className="w-10 h-10 rounded-2xl bg-amber-500/10 flex items-center justify-center text-amber-500">
-                    <Icon icon="solar:star-fall-bold" className="text-2xl" />
-                  </div>
-                  <h2 className="font-heading text-xl font-bold">Key Phrases Learned</h2>
-                </div>
-                {scenarioKeyPhrasesLoading && scenarioKeyPhrases.length === 0 ? (
-                  <div className="bg-background rounded-2xl p-5 border border-border/50 flex items-center justify-center gap-3 text-muted-foreground">
-                    <Leapfrog size="20" speed="2.5" color="currentColor" />
-                    <span className="text-sm font-semibold">Finding key phrases...</span>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {scenarioKeyPhrases.map((kp, i) => (
-                    <div key={i} className="bg-background rounded-2xl p-5 border border-border/50 flex items-center gap-4 shadow-sm">
-                      <button
-                        onClick={() => { triggerHaptic(); speakAiAudio(kp.arabic); }}
-                        className="w-12 h-12 rounded-full bg-primary/10 text-primary flex items-center justify-center cursor-pointer active:scale-95 transition-transform flex-shrink-0"
-                      >
-                        <Icon icon="solar:volume-loud-bold" className="text-2xl" />
-                      </button>
-                      <div className="flex-1">
-                        <div dir="rtl" className="text-xl font-bold text-primary mb-1" style={{ fontFamily: "var(--font-arabic)" }}>{kp.arabic}</div>
-                        <div className="text-sm text-muted-foreground font-semibold">{kp.english}</div>
-                      </div>
-                    </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-
-            <button
-              className="w-full h-16 rounded-[2rem] font-bold text-base uppercase tracking-widest text-white mt-8 flex items-center justify-center gap-3"
-              style={{ background: 'linear-gradient(135deg, var(--primary), var(--secondary))', boxShadow: '0 8px 30px rgba(var(--primary-rgb, 139, 92, 246), 0.3)' }}
-              onClick={() => { triggerHaptic(); resetScenarioChat(); }}
-            >
-              <span>Back to Home</span>
-              <Icon icon="solar:home-2-bold" className="text-2xl" />
-            </button>
-          </main>
-        </div>
-      );
+  async function translateMessage(index, message) {
+    triggerHaptic();
+    const patch = (changes) => setScenarioMessages(prev => prev.map((m, i) => (i === index ? { ...m, ...changes } : m)));
+    patch({ isTranslationVisible: true });
+    if (message.translation) return;
+    try {
+      const { data } = await supabase.functions.invoke("scenario-chat", {
+        body: { action: "translate", text: message.text },
+      });
+      const translation = typeof data === 'string' ? JSON.parse(data).translation : data?.translation;
+      patch({ translation: translation || "Translation unavailable" });
+    } catch {
+      patch({ translation: "Translation unavailable" });
     }
   }
 
-  return null;
+  // ---------- CHOOSE A LEVEL ----------
+  if (scenarioPhase === "difficulty") {
+    return (
+      <Screen header={<ScreenHeader title="Conversation practice" onBack={handleBack} />}>
+        <div className="ui-status">
+          <IconTile size="xl">{scenarioData?.emoji}</IconTile>
+          <h2>{scenarioData?.title}</h2>
+          {scenarioData?.titleAr && <p dir="rtl" lang="ar" className="ui-arabic text-lg">{scenarioData.titleAr}</p>}
+        </div>
+        <SectionTitle title="Choose your level" />
+        {LEVELS.map((level) => (
+          <button key={level.key} type="button" className="ui-card is-row" onClick={() => { triggerHaptic(); startScenarioChat(level.key); }}>
+            <IconTile icon={level.icon} tone={level.tone} />
+            <span className="ui-grow">
+              <h3>{level.label} <span lang="ar" className="ui-arabic font-medium text-muted-foreground">{level.labelAr}</span></h3>
+              <p>{level.desc}</p>
+            </span>
+            <Icon icon="solar:alt-arrow-right-linear" className="ui-chevron" />
+          </button>
+        ))}
+      </Screen>
+    );
+  }
+
+  // ---------- BRIEFING ----------
+  if (scenarioPhase === "briefing") {
+    const words = scenarioVocab[scenarioData?.id] || [];
+    const setting = scenarioContext[scenarioData?.id] || scenarioData?.setting;
+    const limitMessage = scenarioMessages[0]?.isRateLimit ? scenarioMessages[0].text : null;
+    const failed = !scenarioLoading && scenarioMessages.length === 0;
+    return (
+      <Screen
+        header={<ScreenHeader title={scenarioData?.title} subtitle={LEVELS.find((level) => level.key === scenarioDifficulty)?.label} onBack={handleBack} />}
+        footer={limitMessage
+          ? <Button block onClick={handleBack}>Back to home</Button>
+          : failed
+            ? <Button block onClick={() => { triggerHaptic(); startScenarioChat(scenarioDifficulty); }}>Try again</Button>
+            : (
+              <Button
+                block
+                icon={scenarioLoading ? undefined : "solar:chat-round-dots-bold"}
+                loading={scenarioLoading}
+                onClick={() => {
+                  triggerHaptic();
+                  markScenarioCompletedForToday?.();
+                  scenarioStartTimeRef.current = Date.now();
+                  setScenarioPhase("chat");
+                  setTimeout(() => speakAiAudio(scenarioMessages[0].text), 300);
+                }}
+              >
+                Start conversation
+              </Button>
+            )}
+      >
+        {limitMessage ? (
+          <StatusMessage icon="solar:clock-circle-bold" title="Daily limit reached" message={limitMessage} />
+        ) : failed ? (
+          <StatusMessage icon="solar:danger-triangle-bold" title="Couldn't start the conversation" message="Check your connection and try again." />
+        ) : (
+          <>
+            <div className="ui-card ui-stack">
+              <h3>The situation</h3>
+              <p className="!text-base">{setting || "Practise your Arabic in this everyday situation."}</p>
+            </div>
+            {words.length > 0 && (
+              <section className="ui-stack">
+                <SectionTitle title="Useful words"><span>Tap to listen</span></SectionTitle>
+                <div className="hint-list">
+                  {words.map((word) => (
+                    <button key={word.ar} type="button" onClick={() => { triggerHaptic(); speakAiAudio(word.ar); }}>
+                      <strong dir="rtl" lang="ar">{word.ar}</strong>
+                      <small>{word.en}</small>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </Screen>
+    );
+  }
+
+  // ---------- CONVERSATION ----------
+  if (scenarioPhase === "chat") {
+    const canAskForHelp = !scenarioLoading && !scenarioRecording && scenarioMessages.some((message) => message.role === 'ai');
+    return (
+      <div className="ui-screen">
+        <ScreenHeader title={scenarioData?.title} subtitle="Conversation practice" onBack={handleBack} />
+        <main
+          className="ui-screen-main"
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            scenarioScrollPinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          }}
+        >
+          <div className="ui-screen-content" aria-live="polite">
+            {scenarioMessages.map((message, index) => (
+              <div key={index} className={`chat-bubble ${message.role === 'user' ? 'is-user' : 'is-ai'}`}>
+                <div dir="rtl" lang="ar">{message.text}</div>
+                {message.role === 'ai' && (
+                  <div className="chat-tools">
+                    {message.isTranslationVisible
+                      ? <p>{message.translation || 'Translating…'}</p>
+                      : <Button variant="ghost" size="sm" onClick={() => translateMessage(index, message)}>Translate</Button>}
+                    <IconButton
+                      icon={playingAudioUrl === message.text ? "solar:pause-bold" : "solar:volume-loud-bold"}
+                      label={playingAudioUrl === message.text ? "Pause" : "Listen"}
+                      tone={playingAudioUrl === message.text ? "primary" : undefined}
+                      onClick={() => { triggerHaptic(); speakAiAudio(message.text); }}
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+            {displayedStreamText && <div className="chat-bubble is-ai" aria-hidden="true"><div dir="rtl" lang="ar">{displayedStreamText}</div></div>}
+            {scenarioLoading && !displayedStreamText && (
+              <div className="chat-bubble is-ai" role="status" aria-label="Waiting for a reply"><Leapfrog size="26" speed="2.5" color="var(--primary)" /></div>
+            )}
+            <div ref={scenarioChatEndRef} />
+          </div>
+        </main>
+
+        <div className="ui-dock">
+          <div className="ui-dock-inner">
+            {scenarioEnded ? (
+              <Button block trailingIcon="solar:alt-arrow-right-linear" onClick={() => { triggerHaptic(); setScenarioPhase("summary"); onComplete?.(); }}>Finish and review</Button>
+            ) : (
+              <>
+                {helpData && (
+                  <div className="ui-callout is-primary max-h-[34dvh] overflow-y-auto">
+                    <div className="flex items-start gap-2">
+                      <p className="ui-grow">{helpData.explanation}</p>
+                      <IconButton icon="solar:close-circle-linear" label="Close help" tone="quiet" onClick={() => { triggerHaptic(); setHelpData(null); }} />
+                    </div>
+                    {helpData.suggestedResponse && (
+                      <div className="flex items-center gap-3 mt-3">
+                        <div className="ui-grow">
+                          <p className="font-bold">Try saying</p>
+                          <p dir="rtl" lang="ar">{helpData.suggestedResponse}</p>
+                          {helpData.suggestedResponseTranslation && <p>{helpData.suggestedResponseTranslation}</p>}
+                        </div>
+                        <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" onClick={() => { triggerHaptic(); speakAiAudio(helpData.suggestedResponse); }} />
+                      </div>
+                    )}
+                  </div>
+                )}
+                {micError && <p className="ui-error" role="alert">{micError}</p>}
+                <div className="ui-dock-controls">
+                  <IconButton
+                    icon={helpLoading ? "solar:refresh-bold" : "solar:magic-stick-3-bold"}
+                    label="Help me reply"
+                    tone="primary"
+                    className="is-large"
+                    spin={helpLoading}
+                    disabled={!canAskForHelp || helpLoading}
+                    aria-pressed={!!helpData}
+                    onClick={() => (helpData ? (triggerHaptic(), setHelpData(null)) : requestHelp())}
+                  />
+                  <MicButton
+                    recording={scenarioRecording}
+                    loading={scenarioLoading}
+                    seconds={20}
+                    prompt={!scenarioRecording && !scenarioLoading && !playingAudioUrl}
+                    onClick={() => (scenarioRecording ? stopScenarioRecording() : startScenarioRecording())}
+                  />
+                </div>
+                <p className="ui-lead text-center" role="status">
+                  {scenarioRecording ? 'Recording… tap to stop' : scenarioLoading ? 'Waiting for a reply…' : 'Tap to answer in Arabic'}
+                </p>
+              </>
+            )}
+          </div>
+        </div>
+
+        {showExitConfirm && (
+          <Dialog
+            title="Leave this conversation?"
+            message="You won't be able to do it again today."
+            icon="solar:danger-triangle-bold"
+            onClose={() => setShowExitConfirm(false)}
+            actions={<>
+              <Button variant="secondary" onClick={handleBack}>Stay</Button>
+              <Button variant="danger" onClick={() => { triggerHaptic(); onExit(); }}>Leave</Button>
+            </>}
+          />
+        )}
+      </div>
+    );
+  }
+
+  // ---------- SUMMARY ----------
+  const elapsed = scenarioFinalElapsed ?? 0;
+  const minutes = Math.floor(elapsed / 60);
+  return (
+    <Screen
+      contentKey="summary"
+      header={<ScreenHeader title={scenarioData?.title} onBack={handleBack} close />}
+      footer={<Button block onClick={handleBack}>Back to home</Button>}
+    >
+      <StatusMessage celebrate arabic="أحسنت!" title="Conversation complete" message="Nice work speaking Arabic today.">
+        <div className="ui-stat-row">
+          <div><strong>{scenarioTurnCount}</strong><small>Replies</small></div>
+          <div><strong>{minutes > 0 ? `${minutes}m ` : ''}{elapsed % 60}s</strong><small>Speaking time</small></div>
+        </div>
+      </StatusMessage>
+      {(scenarioKeyPhrasesLoading || scenarioKeyPhrases.length > 0) && <SectionTitle title="Phrases to remember" />}
+      {scenarioKeyPhrasesLoading && scenarioKeyPhrases.length === 0 ? <Loading compact label="Finding your key phrases…" /> : scenarioKeyPhrases.map((phrase) => (
+        <div key={phrase.arabic} className="ui-card is-row">
+          <span className="ui-grow">
+            <p dir="rtl" lang="ar" className="post-answer">{phrase.arabic}</p>
+            <p>{phrase.english}</p>
+          </span>
+          <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" onClick={() => { triggerHaptic(); speakAiAudio(phrase.arabic); }} />
+        </div>
+      ))}
+    </Screen>
+  );
 }

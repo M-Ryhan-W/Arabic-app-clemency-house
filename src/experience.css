@@ -230,8 +230,8 @@ select:focus-visible {
 .auth-submit {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  justify-content: center;
+  gap: 12px;
   min-height: 56px;
   padding: 15px 20px;
   border-radius: 14px;
@@ -306,14 +306,6 @@ select:focus-visible {
 /* A stable bottom bar on phones becomes a navigation rail on desktop. */
 .app-dashboard {
   padding-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
-}
-.dashboard-pane > header {
-  padding-top: calc(20px + env(safe-area-inset-top, 0px));
-  backdrop-filter: none;
-}
-.dashboard-pane > main {
-  max-width: var(--content-width);
-  margin-inline: auto;
 }
 .dashboard-pane {
   max-width: var(--content-width);
@@ -535,56 +527,6 @@ select:focus-visible {
     max-width: 520px;
     margin-inline: auto;
   }
-  .dashboard-pane > header {
-    padding-inline: 32px;
-  }
-  .dashboard-pane > main {
-    padding-inline: 32px;
-  }
-  .dashboard-pane[data-tab="home"] > main {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 28px;
-    align-items: start;
-  }
-  .dashboard-pane[data-tab="home"] > main > section {
-    margin: 0;
-  }
-  .dashboard-pane[data-tab="home"] > main > section:first-child {
-    grid-column: 1 / -1;
-  }
-  .dashboard-pane[data-tab="home"] > main > section:last-child {
-    grid-column: 1 / -1;
-  }
-  .dashboard-pane[data-tab="home"] > main > section:last-child > div {
-    aspect-ratio: auto;
-    height: 240px;
-  }
-  .dashboard-pane[data-tab="home"] > main > section:last-child h3 {
-    font-size: 18px;
-  }
-  .dashboard-pane[data-tab="home"]
-    > main
-    > section:nth-child(2)
-    > div:last-child,
-  .dashboard-pane[data-tab="home"]
-    > main
-    > section:nth-child(3)
-    > div:last-child {
-    min-height: 176px;
-  }
-  .dashboard-pane[data-tab="courses"] > main {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 28px;
-    align-items: start;
-  }
-  .dashboard-pane[data-tab="courses"] > main > section {
-    margin: 0;
-  }
-  .dashboard-pane[data-tab="profile"] > main {
-    max-width: 800px;
-  }
   .ai-sheet-overlay {
     justify-content: center;
     align-items: center;
@@ -785,15 +727,6 @@ select:focus-visible {
     margin: auto 18px 0;
     font-size: 13px;
     line-height: 1.8;
-  }
-  .dashboard-pane > header {
-    max-width: var(--content-width);
-    margin-inline: auto;
-    padding-top: 32px;
-    padding-bottom: 24px;
-  }
-  .dashboard-pane > main {
-    padding-bottom: 32px;
   }
 }
 

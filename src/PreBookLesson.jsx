@@ -1,10 +1,10 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Icon } from '@iconify/react';
 import { Capacitor } from '@capacitor/core';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
-import DotLottieReact from './components/AccessibleLottie';
+import { BackButton, Button, IconButton, Loading, PhraseCard, ProgressBar, Screen, ScreenHeader, StatusMessage } from './components/ui';
 import './PreBookLesson.css';
 
 /* ═══════════ HAPTICS ═══════════ */
@@ -177,7 +177,7 @@ function generateSteps(words) {
 }
 
 /* ═══════════ COMPONENT ═══════════ */
-export default function PreBookLesson({ items, loading = false, error = '', onComplete, onExit }) {
+export default function PreBookLesson({ items, loading = false, error = '', onComplete, onExit, onRequestExit, backRef }) {
   const steps = useMemo(() => items && items.length > 0 ? generateSteps(items) : [], [items]);
 
   const [stepIdx, setStepIdx] = useState(0);
@@ -197,7 +197,8 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
   const [usedSet, setUsedSet] = useState(new Set());
   const [shakeIdx, setShakeIdx] = useState(-1);
   const [buildDone, setBuildDone] = useState(false);
-  const [showQuit, setShowQuit] = useState(false);
+  const advanceTimer = useRef(null);
+  const xpTimer = useRef(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
   const speakArabic = useCallback(async (text) => {
@@ -258,7 +259,6 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
       if (Capacitor.isNativePlatform()) TextToSpeech.stop();
       else window.speechSynthesis?.cancel();
     } catch (_) {}
-    window.scrollTo(0, 0);
   }, [stepIdx]);
 
   function addXp(base) {
@@ -267,7 +267,8 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
     setXp(x => x + earned);
     setXpPopup({ amount: earned, mult, key: Date.now() });
     if (mult > 1) playComboSound();
-    setTimeout(() => setXpPopup(null), 1200);
+    clearTimeout(xpTimer.current);
+    xpTimer.current = setTimeout(() => setXpPopup(null), 1200);
   }
 
   function handleCorrect() {
@@ -298,7 +299,8 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
   }
 
   function autoAdvance(ms = 1200) {
-    setTimeout(advance, ms);
+    clearTimeout(advanceTimer.current);
+    advanceTimer.current = setTimeout(advance, ms);
   }
 
   // ── MCQ handler ──
@@ -342,56 +344,47 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
     }
   }
 
+  // The header button, Android back and browser back all do the same thing.
+  const unavailable = loading || !!error || !items || items.length === 0;
+  const accuracy = totalExercises > 0 ? totalCorrect / totalExercises : 1;
+  const finish = () => onComplete({ xp, maxStreak, accuracy });
+  const goBack = () => {
+    if (unavailable) onExit();
+    else if (completed) finish();
+    else onRequestExit();
+  };
+  const handleBack = () => { haptic(); goBack(); };
+  useEffect(() => {
+    backRef.current = goBack;
+  });
+  useEffect(() => () => {
+    backRef.current = null;
+    clearTimeout(advanceTimer.current);
+    clearTimeout(xpTimer.current);
+    try {
+      if (Capacitor.isNativePlatform()) TextToSpeech.stop();
+      else window.speechSynthesis?.cancel();
+    } catch { /* nothing playing */ }
+  }, [backRef]);
+
   // ── Loading state ──
-  if (loading) {
+  if (unavailable) {
     return (
-      <div className="prebook-shell">
-        <div className="prebook-loading">Loading lesson...</div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="prebook-shell">
-        <div className="prebook-loading">
-          <p>{error}</p>
-          <button className="prebook-complete-btn" onClick={() => { haptic(); onExit(); }} style={{ marginTop: 16 }}>
-            Back to lessons
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (!items || items.length === 0) {
-    return (
-      <div className="prebook-shell">
-        <div className="prebook-loading">
-          <p>Lesson content unavailable.</p>
-          <button className="prebook-complete-btn" onClick={() => { haptic(); onExit(); }} style={{ marginTop: 16 }}>
-            Back to lessons
-          </button>
-        </div>
-      </div>
+      <Screen center header={<ScreenHeader title="New words" onBack={handleBack} />} footer={loading ? null : <Button block onClick={handleBack}>Back to lessons</Button>}>
+        {loading
+          ? <Loading label="Loading your lesson…" />
+          : <StatusMessage icon="solar:danger-triangle-bold" title="This lesson didn't load" message={error || 'Check your connection and try again.'} />}
+      </Screen>
     );
   }
 
   // ── Completion screen ──
   if (completed) {
-    const accuracy = totalExercises > 0 ? totalCorrect / totalExercises : 1;
     const stars = accuracy >= 0.9 ? 3 : accuracy >= 0.7 ? 2 : 1;
-
     return (
-      <div className="prebook-shell prebook-complete-shell">
-        <div className="prebook-complete-content">
-          <div className="prebook-complete-lottie">
-            <DotLottieReact src="/animations/done.lottie" loop autoplay style={{ width: 200, height: 200 }} />
-          </div>
-
-          <h1 className="prebook-complete-title">Lesson Complete!</h1>
-
-          <div className="prebook-stars-row">
+      <Screen center footer={<Button block onClick={handleBack}>Continue</Button>}>
+        <StatusMessage celebrate arabic="أحسنت!" title="Lesson complete">
+          <div className="prebook-stars-row" role="img" aria-label={`${stars} out of 3 stars`}>
             {[1, 2, 3].map(i => (
               <motion.div
                 key={i}
@@ -399,85 +392,58 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
                 animate={{ scale: 1, rotate: 0 }}
                 transition={{ delay: 0.3 + i * 0.15, type: 'spring', stiffness: 300 }}
               >
-                <Icon
-                  icon={i <= stars ? "solar:star-bold" : "solar:star-line-duotone"}
-                  className={`prebook-star ${i <= stars ? 'earned' : 'empty'}`}
-                />
+                <Icon icon={i <= stars ? "solar:star-bold" : "solar:star-linear"} className={`prebook-star ${i <= stars ? 'earned' : 'empty'}`} />
               </motion.div>
             ))}
           </div>
-
-          <div className="prebook-stats-grid">
-            <div className="prebook-stat-card">
-              <Icon icon="solar:star-bold" className="prebook-stat-icon xp" />
-              <span className="prebook-stat-value">{xp}</span>
-              <span className="prebook-stat-label">XP Earned</span>
-            </div>
-            <div className="prebook-stat-card">
-              <span className="prebook-stat-icon fire">🔥</span>
-              <span className="prebook-stat-value">{maxStreak}</span>
-              <span className="prebook-stat-label">Best Streak</span>
-            </div>
-            <div className="prebook-stat-card">
-              <Icon icon="solar:target-bold" className="prebook-stat-icon acc" />
-              <span className="prebook-stat-value">{Math.round(accuracy * 100)}%</span>
-              <span className="prebook-stat-label">Accuracy</span>
-            </div>
+          <div className="ui-stat-row">
+            <div><strong>{xp}</strong><small>XP earned</small></div>
+            <div><strong>{maxStreak}</strong><small>Best streak</small></div>
+            <div><strong>{Math.round(accuracy * 100)}%</strong><small>Accuracy</small></div>
           </div>
-
-          <button className="prebook-complete-btn" onClick={() => { haptic(); onComplete({ xp, maxStreak, accuracy }); }}>
-            Continue
-            <Icon icon="solar:arrow-right-linear" className="text-lg" />
-          </button>
-        </div>
-      </div>
+        </StatusMessage>
+      </Screen>
     );
   }
 
   if (!step) return null;
 
-  // ── Main UI ──
-  return (
-    <div className="prebook-shell">
-      {/* ── Header ── */}
-      <header className="prebook-header">
-        <button className="prebook-back" onClick={() => { haptic(); setShowQuit(true); }}>
-          <Icon icon="solar:close-circle-bold" className="text-2xl" />
-        </button>
-
-        <div className="prebook-progress-track">
-          <motion.div
-            className="prebook-progress-fill"
-            initial={false}
-            animate={{ width: `${progress}%` }}
+  const renderOptions = (rtl) => (
+    <div className="quiz-choices">
+      {step.options.map((opt, i) => {
+        const state = !answered ? '' : opt.isCorrect ? 'is-correct' : selectedOpt === opt ? 'is-wrong' : '';
+        return (
+          <motion.button
+            key={i}
+            type="button"
+            className={`quiz-choice ${state}`}
+            onClick={() => handleOption(opt)}
+            disabled={answered}
+            animate={state === 'is-wrong' ? { x: [0, -6, 6, -6, 6, 0] } : {}}
             transition={{ duration: 0.3 }}
-          />
-        </div>
+          >
+            <span className="ui-icon-tile is-primary is-sm" aria-hidden="true">{String.fromCharCode(65 + i)}</span>
+            <span dir={rtl ? 'rtl' : undefined} lang={rtl ? 'ar' : undefined} className={rtl ? 'is-arabic' : undefined}>{opt.text}</span>
+          </motion.button>
+        );
+      })}
+    </div>
+  );
 
+  // ── Main UI ──
+  const canContinue = step.type === 'sentence' || (step.type === 'flashcard' && revealed);
+  const listenText = step.type === 'sentence' ? step.sentenceAr : step.word.word_ar;
+  return (
+    <div className="ui-screen">
+      <header className="ui-screen-header prebook-header">
+        <BackButton close onClick={handleBack} />
+        <ProgressBar value={progress} label="Lesson progress" />
         <div className="prebook-header-stats">
-          <div className="prebook-xp-badge">
-            <Icon icon="solar:star-bold" className="prebook-xp-icon" />
-            <span>{xp}</span>
-          </div>
-
-          <AnimatePresence>
-            {streak >= 2 && (
-              <motion.div
-                className={`prebook-streak-badge ${streak >= 5 ? 'fire' : streak >= 3 ? 'hot' : ''}`}
-                initial={{ scale: 0 }}
-                animate={{ scale: 1 }}
-                exit={{ scale: 0 }}
-                key="streak"
-              >
-                <span className="prebook-fire-emoji">🔥</span>
-                <span>{streak}</span>
-              </motion.div>
-            )}
-          </AnimatePresence>
+          <span className="prebook-xp-badge" aria-label={`${xp} XP`}><Icon icon="solar:star-bold" />{xp}</span>
+          {streak >= 2 && <span className="prebook-streak-badge" aria-label={`${streak} in a row`}><Icon icon="solar:fire-bold" />{streak}</span>}
         </div>
       </header>
 
-      {/* ── XP Float ── */}
       <AnimatePresence>
         {xpPopup && (
           <motion.div
@@ -488,135 +454,50 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
             exit={{ opacity: 0, y: -60 }}
             transition={{ duration: 0.8 }}
           >
-            +{xpPopup.amount} XP
-            {xpPopup.mult > 1 && <span className="prebook-xp-mult"> x{xpPopup.mult}</span>}
+            +{xpPopup.amount} XP{xpPopup.mult > 1 && ` (×${xpPopup.mult})`}
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* ── Quit Confirmation ── */}
-      {showQuit && (
-        <div className="prebook-modal-overlay">
-          <div className="prebook-modal">
-            <h3 className="prebook-modal-title">Leave Lesson?</h3>
-            <p className="prebook-modal-text">Your progress will be lost.</p>
-            <div className="prebook-modal-actions">
-              <button className="prebook-modal-btn stay" onClick={() => { haptic(); setShowQuit(false); }}>
-                Stay
-              </button>
-              <button className="prebook-modal-btn leave" onClick={() => { haptic(); setShowQuit(false); onExit(); }}>
-                Leave
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── Step Content ── */}
-      <main className="prebook-main">
+      <main className="ui-screen-main is-centered">
         <AnimatePresence mode="wait">
           <motion.div
             key={stepIdx}
-            className="prebook-step"
-            initial={{ opacity: 0, x: 40 }}
+            className="ui-screen-content"
+            initial={{ opacity: 0, x: 24 }}
             animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: -40 }}
-            transition={{ duration: 0.2 }}
+            exit={{ opacity: 0, x: -24 }}
+            transition={{ duration: 0.18 }}
           >
-
-            {/* ════════ FLASHCARD ════════ */}
             {step.type === 'flashcard' && (
-              <div className="prebook-flashcard-wrap">
-                <div className="prebook-step-label">NEW WORD</div>
-                <div
-                  className={`prebook-flashcard ${revealed ? 'revealed' : ''}`}
-                  onClick={() => { if (!revealed) { haptic(); setRevealed(true); } }}
-                >
-                  <div className="prebook-flashcard-ar" dir="rtl">{step.word.word_ar}</div>
-                  {step.word.word_transliteration && (
-                    <div className="prebook-flashcard-translit">{step.word.word_transliteration}</div>
-                  )}
-                  <AnimatePresence>
-                    {revealed && (
-                      <motion.div
-                        className="prebook-flashcard-en"
-                        initial={{ opacity: 0, y: 10 }}
-                        animate={{ opacity: 1, y: 0 }}
-                      >
-                        {step.word.word_en}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                  {!revealed && <div className="prebook-tap-hint">Tap to reveal</div>}
-                </div>
-                {revealed && (
-                  <motion.div
-                    className="prebook-action-row"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                  >
-                    <button
-                      className={`prebook-audio-btn ${isSpeaking ? 'playing' : ''}`}
-                      onClick={() => { haptic(); speakArabic(step.word.word_ar); }}
-                    >
-                      <Icon icon="solar:volume-loud-bold" />
-                    </button>
-                    <button className="prebook-continue-btn" onClick={() => { haptic(); advance(); }}>
-                      Continue
-                      <Icon icon="solar:arrow-right-linear" />
-                    </button>
-                  </motion.div>
-                )}
-              </div>
+              <>
+                <p className="ui-eyebrow text-center">New word</p>
+                <PhraseCard arabic={step.word.word_ar} transliteration={step.word.word_transliteration} english={revealed ? step.word.word_en : null} />
+              </>
             )}
 
-            {/* ════════ SENTENCE ════════ */}
             {step.type === 'sentence' && (
-              <div className="prebook-sentence-wrap">
-                <div className="prebook-step-label">IN CONTEXT</div>
-                <div className="prebook-sentence-card">
-                  <p className="prebook-sentence-ar" dir="rtl">{step.sentenceAr}</p>
-                  <div className="prebook-sentence-divider" />
-                  <p className="prebook-sentence-en">{step.sentenceEn}</p>
-                </div>
-                <div className="prebook-sentence-word-badge">
-                  <span className="prebook-sentence-word-ar" dir="rtl">{step.word.word_ar}</span>
-                  <span className="prebook-sentence-word-eq">=</span>
-                  <span className="prebook-sentence-word-en">{step.word.word_en}</span>
-                </div>
-                <div className="prebook-action-row">
-                  <button
-                    className={`prebook-audio-btn ${isSpeaking ? 'playing' : ''}`}
-                    onClick={() => { haptic(); speakArabic(step.sentenceAr); }}
-                  >
-                    <Icon icon="solar:volume-loud-bold" />
-                  </button>
-                  <button className="prebook-continue-btn" onClick={() => { haptic(); advance(); }}>
-                    Continue
-                    <Icon icon="solar:arrow-right-linear" />
-                  </button>
-                </div>
-              </div>
+              <>
+                <p className="ui-eyebrow text-center">In a sentence</p>
+                <PhraseCard size="md" arabic={step.sentenceAr} english={step.sentenceEn} />
+                <p className="ui-lead text-center"><span dir="rtl" lang="ar" className="ui-arabic text-xl text-primary">{step.word.word_ar}</span> means {step.word.word_en}</p>
+              </>
             )}
 
-            {/* ════════ BUILD WORD ════════ */}
             {step.type === 'build' && (
-              <div className="prebook-build-wrap">
-                <div className="prebook-step-label">SPELL THE WORD</div>
-                <div className="prebook-build-meaning">&ldquo;{step.word.word_en}&rdquo;</div>
-
+              <>
+                <p className="ui-eyebrow text-center">Spell the word</p>
+                <h2 className="quiz-question">{step.word.word_en}</h2>
                 <div className="prebook-build-slots" dir="rtl">
                   {step.letters.map((_, i) => (
-                    <div key={i} className={`prebook-slot ${i < placed.length ? 'filled' : 'empty'}`}>
-                      <span>{i < placed.length ? placed[i] : ''}</span>
-                    </div>
+                    <div key={i} className={`prebook-slot ${i < placed.length ? 'filled' : 'empty'}`}><span>{placed[i] || ''}</span></div>
                   ))}
                 </div>
-
-                <div className="prebook-letter-pool">
+                <div className="prebook-letter-pool" dir="rtl">
                   {step.shuffled.map((item, i) => (
                     <motion.button
                       key={i}
+                      type="button"
                       className={`prebook-letter-btn ${usedSet.has(i) ? 'used' : ''}`}
                       onClick={() => handleLetterTap(i)}
                       disabled={usedSet.has(i)}
@@ -627,86 +508,37 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
                     </motion.button>
                   ))}
                 </div>
-
-                {buildDone && (
-                  <motion.div
-                    className="prebook-build-check"
-                    initial={{ scale: 0 }}
-                    animate={{ scale: 1 }}
-                    transition={{ type: 'spring', stiffness: 400 }}
-                  >
-                    <Icon icon="solar:check-circle-bold" />
-                  </motion.div>
-                )}
-              </div>
+                {buildDone && <p className="quiz-feedback" role="status"><Icon icon="solar:check-circle-bold" />Correct</p>}
+              </>
             )}
 
-            {/* ════════ MATCH (Arabic → English) ════════ */}
             {step.type === 'match' && (
-              <div className="prebook-match-wrap">
-                <div className="prebook-step-label">WHAT DOES THIS MEAN?</div>
-                <div className="prebook-match-prompt" dir="rtl">{step.word.word_ar}</div>
-
-                <div className="prebook-options">
-                  {step.options.map((opt, i) => {
-                    let cls = '';
-                    if (answered) {
-                      if (opt.isCorrect) cls = 'correct';
-                      else if (selectedOpt === opt) cls = 'wrong';
-                    }
-                    return (
-                      <motion.button
-                        key={i}
-                        className={`prebook-option ${cls}`}
-                        onClick={() => handleOption(opt)}
-                        disabled={answered}
-                        animate={answered && selectedOpt === opt && !opt.isCorrect ? { x: [0, -6, 6, -6, 6, 0] } : {}}
-                        transition={{ duration: 0.3 }}
-                      >
-                        <span className="prebook-option-letter">{String.fromCharCode(65 + i)}</span>
-                        <span className="prebook-option-text">{opt.text}</span>
-                      </motion.button>
-                    );
-                  })}
-                </div>
-              </div>
+              <>
+                <p className="ui-eyebrow text-center">What does this mean?</p>
+                <PhraseCard arabic={step.word.word_ar} />
+                {renderOptions(false)}
+              </>
             )}
 
-            {/* ════════ RECALL (English → Arabic) ════════ */}
             {step.type === 'recall' && (
-              <div className="prebook-recall-wrap">
-                <div className="prebook-step-label">HOW DO YOU SAY THIS?</div>
-                <div className="prebook-recall-prompt">{step.word.word_en}</div>
-
-                <div className="prebook-options">
-                  {step.options.map((opt, i) => {
-                    let cls = '';
-                    if (answered) {
-                      if (opt.isCorrect) cls = 'correct';
-                      else if (selectedOpt === opt) cls = 'wrong';
-                    }
-                    return (
-                      <motion.button
-                        key={i}
-                        className={`prebook-option ${cls}`}
-                        onClick={() => handleOption(opt)}
-                        disabled={answered}
-                        dir="rtl"
-                        animate={answered && selectedOpt === opt && !opt.isCorrect ? { x: [0, -6, 6, -6, 6, 0] } : {}}
-                        transition={{ duration: 0.3 }}
-                      >
-                        <span className="prebook-option-letter">{String.fromCharCode(65 + i)}</span>
-                        <span className="prebook-option-text">{opt.text}</span>
-                      </motion.button>
-                    );
-                  })}
-                </div>
-              </div>
+              <>
+                <p className="ui-eyebrow text-center">How do you say this?</p>
+                <h2 className="quiz-question">{step.word.word_en}</h2>
+                {renderOptions(true)}
+              </>
             )}
-
           </motion.div>
         </AnimatePresence>
       </main>
+
+      {(canContinue || step.type === 'flashcard') && (
+        <footer className="ui-action-bar">
+          <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" className="is-large" onClick={() => { haptic(); speakArabic(listenText); }} />
+          {canContinue
+            ? <Button className="flex-1" onClick={() => { haptic(); advance(); }}>Continue</Button>
+            : <Button className="flex-1" onClick={() => { haptic(); setRevealed(true); }}>Show meaning</Button>}
+        </footer>
+      )}
     </div>
   );
 }

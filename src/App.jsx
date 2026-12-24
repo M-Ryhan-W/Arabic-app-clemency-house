@@ -12,8 +12,10 @@ import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { Share } from '@capacitor/share';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { VoiceRecorder } from '@independo/capacitor-voice-recorder';
-import DotLottieReact from './components/AccessibleLottie';
-import { MdArrowBackIosNew, MdArrowForwardIos } from "react-icons/md";
+import {
+  ActivityBadge, AudioPlayer, Badge, Button, CarouselActions, Dialog, IconButton, IconTile, ListRow, Loading,
+  MicButton, PhraseCard, ProgressBar, Screen, ScreenHeader, SectionTitle, Segmented, StatTile, StatusMessage, TabHeader,
+} from './components/ui';
 import { Icon } from "@iconify/react";
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import "./App.css";
@@ -269,12 +271,6 @@ const speakText = (text, lang = 'ar-SA') => {
   synth.speak(utterance);
 };
 
-// Convert number to Arabic numerals (٠١٢٣٤٥)
-const toArabicNum = (n) => {
-  const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
-  return String(n).split('').map(d => arabicDigits[+d] || d).join('');
-};
-
 // Normalize Arabic text (remove tashkeel, normalize alef/ya/ta-marbuta)
 const normalizeArabic = (s = "") =>
   s
@@ -292,6 +288,31 @@ const scoreSimilarity = (a, b) => {
   const common = [...A].filter(x => B.has(x)).length;
   return common / Math.max(A.size, B.size);
 };
+
+// One spoken line in a story. New lines scroll into view while the audio plays.
+function DialogueLine({ line, showTranslation, follow }) {
+  const row = useRef(null);
+  const speaker = line.speakers;
+  useEffect(() => {
+    if (follow) row.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    // Only when the line first appears.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <div ref={row} className={`dialogue-line ${speaker?.bubble_side === 'right' ? 'is-right' : ''}`}>
+      <span className="ui-avatar" aria-hidden="true">
+        {speaker?.avatar_url ? <img src={speaker.avatar_url} alt="" /> : speaker?.display_name_ar?.[0] || '؟'}
+      </span>
+      <div>
+        {speaker?.display_name_ar && <small lang="ar">{speaker.display_name_ar}</small>}
+        <div className="dialogue-bubble">
+          <p dir="rtl" lang="ar">{line.text_ar}</p>
+          {showTranslation && line.text_en && <p>{line.text_en}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 // ============ SPLASH SCREEN COMPONENT ============
 function SplashScreen() {
@@ -668,34 +689,26 @@ function App() {
 
   // LESSON PROGRESS STATE
   const [lessonProgress, setLessonProgress] = useState([]); // [{lesson_id, hearts_left}, ...]
-  const [showExitModal, setShowExitModal] = useState(false);
   const [audioProgress, setAudioProgress] = useState(0);
 
   // PROFILE MENU STATE
-  const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
-  const [showQuitQuizConfirm, setShowQuitQuizConfirm] = useState(false);
-  const [showQuitStoryConfirm, setShowQuitStoryConfirm] = useState(false);
 
   // EXIT BOTTOM SHEET STATE
   const [showExitSheet, setShowExitSheet] = useState(false);
 
   // UNIFIED STATE REFS FOR ANDROID BACK HANDLER
-  // pictureBackOneStepRef holds the always-fresh version of pictureBackOneStep
-  // so the Capacitor backButton listener (registered once) doesn't run a stale
-  // closure that misreads picturePhase and skips the confirm dialog.
-  const pictureBackOneStepRef = useRef(() => {});
-  const stateRefs = useRef({
-    activeLesson: null,
-    currentWotd: null,
-    practiceMode: null,
-    selectedStage: null,
-    showStreaksPage: false,
-    activePictureLesson: null,
-    user: null,
-    showTeacherDashboard: false,
-    showTeacherStudentPosts: false
-  });
+  // "Back" is worked out on every render by getBackAction(); the Android and
+  // browser listeners are registered once and read the latest one from here.
+  const backActionRef = useRef(null);
+  const canExitRef = useRef(false);
+  const childBackRef = useRef(null); // set by ScenarioChat and PreBookLesson
+  const ignorePopRef = useRef(false);
+  const [, setBackTick] = useState(0);
+  const postOpenedByTeacherRef = useRef(null); // tab to return to
+  const lessonRequestRef = useRef(0);
+  const pictureSessionRef = useRef(0);
+  const dashboardScrollRef = useRef(0);
 
   // TRANSITION OVERLAY STATE
   const [transitioning, setTransitioning] = useState(false);
@@ -754,6 +767,7 @@ function App() {
   const [activeExerciseType, setActiveExerciseType] = useState(null); // 'read_aloud' | 'translate' | 'daily_question'
   const [activeExerciseIndex, setActiveExerciseIndex] = useState(null);
   const [communityPosts, setCommunityPosts] = useState([]);
+  const [communityPostsFailed, setCommunityPostsFailed] = useState(false);
   const [loadingCommunityPosts, setLoadingCommunityPosts] = useState(false);
   const [loadingMoreCommunityPosts, setLoadingMoreCommunityPosts] = useState(false);
   const [communityHasMore, setCommunityHasMore] = useState(false);
@@ -1440,398 +1454,49 @@ function App() {
     };
   }, [user]);
 
-  // Keep refs in sync with routing states for the hardware back listener
+  // Android back button
   useEffect(() => {
-    stateRefs.current = {
-      activeLesson,
-      currentWotd,
-      wotdPhase,
-      practiceMode,
-      selectedStage,
-      showStreaksPage,
-      activePictureLesson,
-      activeSpeakingLesson,
-      user,
-      communityView,
-      showMyPosts,
-      showLeaderboard,
-      showTeacherDashboard,
-      showTeacherStudentPosts,
-      activeTab,
-      activeExerciseType,
-      activeExerciseIndex
-    };
-  }, [activeLesson, currentWotd, wotdPhase, practiceMode, selectedStage, showStreaksPage, activePictureLesson, activeSpeakingLesson, user, communityView, showMyPosts, showLeaderboard, showTeacherDashboard, showTeacherStudentPosts, activeTab, activeExerciseType, activeExerciseIndex]);
-
-  // Native Android hardware back button handling via Capacitor
-  useEffect(() => {
-    let backListenerHandle = null;
-
-    const setupBackListener = async () => {
-      backListenerHandle = await CapacitorApp.addListener('backButton', (event) => {
-        // 🔴 IMPORTANT: stop default behaviour (closing app)
-        event.preventDefault?.();
-
-        const state = stateRefs.current;
-
-        // 1. Inside a core lesson
-        if (state.activeLesson) {
-          setShowExitModal(true);
-          return;
-        }
-
-        // 2. Inside Word of the Day — navigate back through phases
-        if (state.practiceMode === "wotd") {
-          setTransitionDirection("back");
-          if (state.wotdPhase === "examples") {
-            setWotdPhase("word");
-          } else if (state.wotdPhase === "word") {
-            setWotdPhase("intro");
-          } else {
-            // intro or complete — exit to home
-            setTransitionDirection("back");
-            setPracticeMode(null);
-            resetWotdFlow();
-          }
-          return;
-        }
-
-        // 2.5. Inside Scenario Chat — handled by ScenarioChat's own listener
-        if (scenarioPhase) {
-          return;
-        }
-
-        // 3. Inside Picture Describe Lesson — step back one phase.
-        // Use the ref so we always invoke the current closure (this listener
-        // is registered once at mount and would otherwise see stale state).
-        if (state.activePictureLesson) {
-          pictureBackOneStepRef.current();
-          return;
-        }
-        // (legacy cleanup kept for safety)
-        if (false) {
-          setPicturePhase("lessons");
-          setActivePictureLesson(null);
-          setPictureVocab([]);
-          setPictureVocabIndex(0);
-          setPictureTranscript("");
-          setPictureMatchPercent(0);
-          setPictureMatchedWords([]);
-          setPictureMissedWords([]);
-          setShowPictureHint(false);
-          setPictureRecording(false);
-          setPictureCheckingAnswer(false);
-          setAiFeedback(null);
-          setLoadingAiFeedback(false);
-          setPictureFeedbackSteps([]);
-          setPictureFeedbackIndex(0);
-          setPictureScore(null);
-          setPictureVocabStats(null);
-          setChallengeRecording(false);
-          setChallengeCompleted({});
-          setChallengeResult({});
-          setChallengeChecking(false);
-          setAnalysisStep(0);
-          if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
-          if (challengeRecorderRef.current) {
-            try { challengeRecorderRef.current.stop(); } catch { }
-            challengeRecorderRef.current = null;
-          }
-          if (challengeStreamRef.current) {
-            challengeStreamRef.current.getTracks().forEach(t => t.stop());
-            challengeStreamRef.current = null;
-          }
-          return;
-        }
-
-        // 3.5. Inside Speaking Lesson
-        if (state.activeSpeakingLesson) {
-          backToSpeakingLessons();
-          return;
-        }
-
-        // 4. Inside Speaking Practice sub-menu
-        if (state.practiceMode) {
-          setTransitionDirection("back");
-          setPracticeMode(null);
-          return;
-        }
-
-        // 5. Inside a specific Stage (Book view)
-        if (state.selectedStage) {
-          setTransitionDirection("back");
-          setSelectedStage(null);
-          return;
-        }
-
-        // 6. Inside Streaks Page
-        if (state.showStreaksPage) {
-          setTransitionDirection("back");
-          setShowStreaksPage(false);
-          return;
-        }
-
-        // 7. Inside My Posts overlay
-        if (state.showMyPosts) {
-          setTransitionDirection("back");
-          setShowMyPosts(false);
-          return;
-        }
-
-        // 7b. Inside Leaderboard overlay
-        if (state.showLeaderboard) {
-          setTransitionDirection("back");
-          setShowLeaderboard(false);
-          return;
-        }
-
-        // 7c. Inside Teacher student posts overlay
-        if (state.showTeacherStudentPosts) {
-          setTransitionDirection("back");
-          setShowTeacherStudentPosts(false);
-          return;
-        }
-
-        // 7d. Inside Teacher Dashboard overlay
-        if (state.showTeacherDashboard) {
-          setTransitionDirection("back");
-          setShowTeacherDashboard(false);
-          return;
-        }
-
-        // 8a. Community feed with exercise expanded (inline)
-        if (state.activeTab === 'community' && state.communityView === 'feed' && state.activeExerciseType) {
-          cleanupPreviewAudio();
-          if (state.activeExerciseType === 'daily_question' || state.activeExerciseIndex === null) {
-            setActiveExerciseType(null);
-            setActiveExerciseIndex(null);
-            communityExerciseRef.current = false;
-            setCommunityTypedAnswer('');
-            setRecordedAudio(null);
-          } else {
-            setActiveExerciseIndex(null);
-            setCommunityTypedAnswer('');
-            setRecordedAudio(null);
-          }
-          return;
-        }
-
-        // 8b. Inside Community sub-view (post_detail)
-        if (state.activeTab === 'community' && state.communityView !== 'feed') {
-          setTransitionDirection("back");
-          if (state.communityView === 'post_detail') {
-            if (communityAudioRef.current) { communityAudioRef.current.pause(); communityAudioRef.current = null; }
-            setCommunityView('feed');
-            setSelectedPost(null);
-            setPostCorrections([]);
-          } else {
-            setCommunityView('feed');
-            setActiveExerciseType(null);
-            setActiveExerciseIndex(null);
-            communityExerciseRef.current = false;
-          }
-          return;
-        }
-
-        // 9. On Home Root (None of the above are active)
-        if (state.user) {
-          setShowExitSheet(true);
-        }
-      });
-    };
-
-    setupBackListener();
-
+    let disposed = false;
+    let handle = null;
+    CapacitorApp.addListener('backButton', () => {
+      if (backActionRef.current) backActionRef.current();
+      else if (canExitRef.current) setShowExitSheet(true);
+      else CapacitorApp.minimizeApp();
+    }).then((listener) => {
+      if (disposed) listener.remove();
+      else handle = listener;
+    });
     return () => {
-      if (backListenerHandle && typeof backListenerHandle.remove === 'function') {
-        backListenerHandle.remove();
-      }
+      disposed = true;
+      handle?.remove();
     };
-  }, []); // Register only ONCE
+  }, []);
 
-  // Web browser back button handling via history API (mirrors Capacitor back button)
-  useEffect(() => {
-    if (Capacitor.isNativePlatform()) return; // Only for web
-
-    // Determine if we're in any sub-screen
-    const isInSubScreen = () => {
-      const s = stateRefs.current;
-      return !!(s.activeLesson || s.practiceMode || s.selectedStage || s.showStreaksPage ||
-        s.activePictureLesson || s.activeSpeakingLesson || s.showMyPosts || s.showLeaderboard ||
-        s.showTeacherDashboard || s.showTeacherStudentPosts || scenarioPhase ||
-        (s.activeTab === 'community' && (s.activeExerciseType || s.communityView !== 'feed')));
-    };
-
-    // Push a history guard entry so back button triggers popstate instead of leaving
-    const pushGuard = () => {
-      if (isInSubScreen()) {
-        window.history.pushState({ appGuard: true }, '');
-      }
-    };
-
-    const handlePopState = (e) => {
-      const state = stateRefs.current;
-
-      // 1. Inside a core lesson
-      if (state.activeLesson) {
-        setShowExitModal(true);
-        pushGuard();
-        return;
-      }
-
-      // 2. Inside Word of the Day
-      if (state.practiceMode === "wotd") {
-        setTransitionDirection("back");
-        if (state.wotdPhase === "examples") {
-          setWotdPhase("word");
-        } else if (state.wotdPhase === "word") {
-          setWotdPhase("intro");
-        } else {
-          setTransitionDirection("back");
-          setPracticeMode(null);
-          resetWotdFlow();
-        }
-        pushGuard();
-        return;
-      }
-
-      // 2.5. Inside Scenario Chat
-      if (scenarioPhase) {
-        pushGuard();
-        return;
-      }
-
-      // 3. Inside Picture Describe Lesson — step back one phase.
-      // Same staleness concern as the Capacitor listener — go through the ref.
-      if (state.activePictureLesson) {
-        pictureBackOneStepRef.current();
-        pushGuard();
-        return;
-      }
-
-      // 3.5. Inside Speaking Lesson
-      if (state.activeSpeakingLesson) {
-        backToSpeakingLessons();
-        pushGuard();
-        return;
-      }
-
-      // 4. Inside Speaking Practice sub-menu
-      if (state.practiceMode) {
-        setTransitionDirection("back");
-        setPracticeMode(null);
-        return;
-      }
-
-      // 5. Inside a specific Stage (Book view)
-      if (state.selectedStage) {
-        setTransitionDirection("back");
-        setSelectedStage(null);
-        return;
-      }
-
-      // 6. Inside Streaks Page
-      if (state.showStreaksPage) {
-        setTransitionDirection("back");
-        setShowStreaksPage(false);
-        return;
-      }
-
-      // 7. Inside My Posts overlay
-      if (state.showMyPosts) {
-        setTransitionDirection("back");
-        setShowMyPosts(false);
-        return;
-      }
-
-      // 7b. Inside Leaderboard overlay
-      if (state.showLeaderboard) {
-        setTransitionDirection("back");
-        setShowLeaderboard(false);
-        return;
-      }
-
-      // 7c. Inside Teacher student posts overlay
-      if (state.showTeacherStudentPosts) {
-        setTransitionDirection("back");
-        setShowTeacherStudentPosts(false);
-        return;
-      }
-
-      // 7d. Inside Teacher Dashboard overlay
-      if (state.showTeacherDashboard) {
-        setTransitionDirection("back");
-        setShowTeacherDashboard(false);
-        return;
-      }
-
-      // 8a. Community feed with exercise expanded
-      if (state.activeTab === 'community' && state.communityView === 'feed' && state.activeExerciseType) {
-        cleanupPreviewAudio();
-        if (state.activeExerciseType === 'daily_question' || state.activeExerciseIndex === null) {
-          setActiveExerciseType(null);
-          setActiveExerciseIndex(null);
-          communityExerciseRef.current = false;
-          setCommunityTypedAnswer('');
-          setRecordedAudio(null);
-        } else {
-          setActiveExerciseIndex(null);
-          setCommunityTypedAnswer('');
-          setRecordedAudio(null);
-        }
-        pushGuard();
-        return;
-      }
-
-      // 8b. Inside Community sub-view (post_detail)
-      if (state.activeTab === 'community' && state.communityView !== 'feed') {
-        setTransitionDirection("back");
-        if (state.communityView === 'post_detail') {
-          if (communityAudioRef.current) { communityAudioRef.current.pause(); communityAudioRef.current = null; }
-          setCommunityView('feed');
-          setSelectedPost(null);
-          setPostCorrections([]);
-        } else {
-          setCommunityView('feed');
-          setActiveExerciseType(null);
-          setActiveExerciseIndex(null);
-          communityExerciseRef.current = false;
-        }
-        return;
-      }
-
-      // 9. On Home Root — let browser navigate away naturally (don't prevent)
-    };
-
-    window.addEventListener('popstate', handlePopState);
-
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
-  }, [scenarioPhase]); // scenarioPhase is read directly, not from refs
-
-  // Push/remove browser history guard when entering/leaving sub-screens (web only)
+  // Browser back button
   useEffect(() => {
     if (Capacitor.isNativePlatform()) return;
+    const handlePopState = () => {
+      if (ignorePopRef.current) ignorePopRef.current = false;
+      else backActionRef.current?.();
+      // Re-render so the history entry is put back if there is more to close.
+      setBackTick((tick) => tick + 1);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
-    const inSubScreen = !!(activeLesson || practiceMode || selectedStage || showStreaksPage ||
-      activePictureLesson || activeSpeakingLesson || showMyPosts || showLeaderboard ||
-      showTeacherDashboard || showTeacherStudentPosts || scenarioPhase ||
-      (activeTab === 'community' && (activeExerciseType || communityView !== 'feed')));
-
-    if (inSubScreen && (!window.history.state || !window.history.state.appGuard)) {
-      window.history.pushState({ appGuard: true }, '');
+  // Full-screen activities start at the top; coming back restores the tab's scroll position.
+  const onDashboard = practiceMode === null && !activeLesson && !activeSpeakingLesson && !scenarioPhase;
+  useLayoutEffect(() => {
+    if (!onDashboard) {
+      window.scrollTo(0, 0);
+      return;
     }
-  }, [activeLesson, practiceMode, selectedStage, showStreaksPage, activePictureLesson,
-    activeSpeakingLesson, showMyPosts, showLeaderboard, showTeacherDashboard,
-    showTeacherStudentPosts, scenarioPhase, activeTab, activeExerciseType, communityView]);
-
-  // Scroll to top when navigating between screens
-  useEffect(() => {
-    window.scrollTo(0, 0);
-  }, [activeLesson, practiceMode, selectedStage, showStreaksPage, activePictureLesson,
-    activeSpeakingLesson, showMyPosts, showLeaderboard, showTeacherDashboard,
-    showTeacherStudentPosts, scenarioPhase, communityView, wotdPhase]);
+    window.scrollTo(0, dashboardScrollRef.current);
+    const rememberScroll = () => { dashboardScrollRef.current = window.scrollY; };
+    window.addEventListener('scroll', rememberScroll, { passive: true });
+    return () => window.removeEventListener('scroll', rememberScroll);
+  }, [onDashboard]);
 
   // Cleanup on unmount — prevent leaked timers, mic locks, and orphaned audio
   useEffect(() => {
@@ -2530,7 +2195,7 @@ function App() {
 
     if (error) {
       console.error("Save profile error:", error);
-      alert("Failed to save profile: " + error.message);
+      showInfoToast("Failed to save profile: " + error.message, 'solar:danger-triangle-bold');
     } else {
       setUserProfile({ id: user.id, display_name: profileSetupName.trim(), avatar_url: profileSetupAvatar });
       setShowProfileSetup(false);
@@ -2606,11 +2271,36 @@ function App() {
   }
 
   function openTeacherStudentPost(post) {
+    postOpenedByTeacherRef.current = activeTab;
     setShowTeacherStudentPosts(false);
     setShowTeacherDashboard(false);
-    setTransitionDirection("forward");
     switchTab("community");
-    openPostDetail(post);
+    openPostDetail({ ...post, profiles: post.profiles || teacherSelectedStudent });
+  }
+
+  function closePostDetail() {
+    if (isRecording) cancelRecording();
+    if (communityAudioRef.current) { communityAudioRef.current.pause(); communityAudioRef.current = null; }
+    cleanupPreviewAudio();
+    setPlayingPostId(null);
+    setComAudioProgress(0);
+    setComAudioTime(0);
+    setTransitionDirection("back");
+    setCommunityView('feed');
+    setSelectedPost(null);
+    setPostCorrections([]);
+    setCorrectionText('');
+    setCorrectionInputMode('text');
+    setRecordedAudio(null);
+    setSpeechError('');
+    communityExerciseRef.current = false;
+    correctionRecordingRef.current = false;
+    if (postOpenedByTeacherRef.current) {
+      switchTab(postOpenedByTeacherRef.current);
+      setShowTeacherDashboard(true);
+      setShowTeacherStudentPosts(true);
+      postOpenedByTeacherRef.current = null;
+    }
   }
 
   async function loadDailyExercises() {
@@ -2692,6 +2382,7 @@ function App() {
   async function loadCommunityPosts(filter = 'all', { append = false, offset = 0 } = {}) {
     if (append) setLoadingMoreCommunityPosts(true);
     else setLoadingCommunityPosts(true);
+    setCommunityPostsFailed(false);
     try {
       const cutoff = new Date(Date.now() - COMMUNITY_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
       let query = supabase
@@ -2708,6 +2399,7 @@ function App() {
       const { data, error } = await query;
       if (error) {
         console.error("Error loading community posts:", error);
+        setCommunityPostsFailed(true);
       } else {
         // Fetch profiles for all unique user_ids
         const posts = data || [];
@@ -2810,7 +2502,7 @@ function App() {
 
       if (error) {
         console.error("Error submitting post:", error);
-        alert("Failed to post: " + (error.message || "Unknown error"));
+        showInfoToast("Failed to post: " + (error.message || "Unknown error"), 'solar:danger-triangle-bold');
       } else {
         // Update completion count
         setUserCompletions(prev => ({ ...prev, [activeExerciseType]: (prev[activeExerciseType] || 0) + 1 }));
@@ -2834,7 +2526,7 @@ function App() {
       }
     } catch (err) {
       console.error("submitCommunityPost error:", err);
-      alert("Something went wrong: " + (err.message || "Unknown error"));
+      showInfoToast("Something went wrong: " + (err.message || "Unknown error"), 'solar:danger-triangle-bold');
     }
     setSubmittingPost(false);
   }
@@ -2860,8 +2552,8 @@ function App() {
     setLoadingMyPosts(false);
   }
 
-  function showConfirm({ title, message, variant = 'danger', confirmLabel = 'Delete', onConfirm }) {
-    setConfirmModal({ title, message, variant, confirmLabel, onConfirm });
+  function showConfirm({ title, message, variant = 'danger', confirmLabel = 'Delete', cancelLabel = 'Cancel', onConfirm }) {
+    setConfirmModal({ title, message, variant, confirmLabel, cancelLabel, onConfirm });
   }
 
   async function deleteMyCorrection(correctionId, postId) {
@@ -2902,7 +2594,7 @@ function App() {
         .eq("user_id", user.id);
       if (error) {
         console.error("Error deleting post:", error);
-        alert("Failed to delete: " + (error.message || "Unknown error"));
+        showInfoToast("Failed to delete: " + (error.message || "Unknown error"), 'solar:danger-triangle-bold');
       } else {
         setMyPosts(prev => prev.filter(p => p.id !== postId));
         setCommunityPosts(prev => prev.filter(p => p.id !== postId));
@@ -2940,22 +2632,7 @@ function App() {
         setMyPosts(prev => prev.filter(post => post.id !== targetId));
 
         if (selectedPost?.id === targetId) {
-          if (communityAudioRef.current) {
-            communityAudioRef.current.pause();
-            communityAudioRef.current = null;
-          }
-          cleanupPreviewAudio();
-          setPlayingPostId(null);
-          setComAudioProgress(0);
-          setComAudioTime(0);
-          setCommunityView('feed');
-          setSelectedPost(null);
-          setPostCorrections([]);
-          setCorrectionText('');
-          setCorrectionInputMode('text');
-          setRecordedAudio(null);
-          communityExerciseRef.current = false;
-          correctionRecordingRef.current = false;
+          closePostDetail();
         }
       } else {
         setPostCorrections(prev => prev.filter(corr => corr.id !== targetId));
@@ -2986,7 +2663,7 @@ function App() {
       }
     } catch (err) {
       console.error("moderateCommunityItem error:", err);
-      alert(err.message || "Moderation failed.");
+      showInfoToast(err.message || "Moderation failed.", 'solar:danger-triangle-bold');
     } finally {
       setModeratingTargetKey(null);
     }
@@ -3066,7 +2743,7 @@ function App() {
       }
       if (!res.ok && !json.skipped) {
         console.error("AI feedback failed:", json);
-        alert(json.error || "AI feedback failed. Please try again.");
+        showInfoToast(json.error || "AI feedback failed. Please try again.", 'solar:danger-triangle-bold');
         return;
       }
 
@@ -3093,7 +2770,7 @@ function App() {
       showInfoToast(json.skipped ? 'AI feedback already exists' : 'AI feedback ready!', 'solar:magic-stick-3-bold');
     } catch (e) {
       console.error("AI feedback request error:", e);
-      alert("AI feedback failed. Please try again.");
+      showInfoToast("AI feedback failed. Please try again.", 'solar:danger-triangle-bold');
     } finally {
       setAiFeedbackLoading(prev => { const s = new Set(prev); s.delete(postId); return s; });
     }
@@ -3120,13 +2797,14 @@ function App() {
       if (error) {
         if (handleRateLimitError({ error, fallbackTitle: 'Correction limit reached' })) return;
         console.error("Error submitting correction:", error);
-        alert("Failed to post correction: " + (error.message || "Unknown error"));
+        showInfoToast("Failed to post correction: " + (error.message || "Unknown error"), 'solar:danger-triangle-bold');
         return;
       }
 
       if (data) {
         data.profiles = userProfile || { display_name: 'Learner', avatar_url: null };
         setPostCorrections(prev => [...prev, data]);
+        setCommunityPosts(prev => prev.map(p => p.id === postId ? { ...p, corrections_count: (p.corrections_count || 0) + 1 } : p));
         setCorrectionText('');
         cleanupPreviewAudio();
         setRecordedAudio(null);
@@ -3136,7 +2814,7 @@ function App() {
       }
     } catch (err) {
       console.error("submitCorrection error:", err);
-      alert("Something went wrong: " + (err.message || "Unknown error"));
+      showInfoToast("Something went wrong: " + (err.message || "Unknown error"), 'solar:danger-triangle-bold');
     } finally {
       setSubmittingCorrection(false);
     }
@@ -3482,9 +3160,9 @@ function App() {
       primeWotdAudio(wordData, examplesData || []);
     } catch (err) {
       console.error("Error in loadWordOfTheDay:", err);
+    } finally {
+      setLoadingWotd(false);
     }
-
-    setLoadingWotd(false);
   }
 
   // Prime client caches from audio_base64 columns on wotd rows.
@@ -3623,8 +3301,9 @@ function App() {
       }
     } catch (err) {
       console.error("Error in loadPictureOfTheDay:", err);
+    } finally {
+      setLoadingPictureLessons(false);
     }
-    setLoadingPictureLessons(false);
   }
 
   async function openPictureDescribeLesson(lesson) {
@@ -3737,6 +3416,9 @@ function App() {
 
   // Start recording for picture describe
   const startPictureRecording = async () => {
+    // A recording that is discarded must not come back as feedback later.
+    const session = ++pictureSessionRef.current;
+    const isDiscarded = () => session !== pictureSessionRef.current;
     try {
       setSpeechError("");
 
@@ -3750,6 +3432,10 @@ function App() {
       setPictureRecording(true);
 
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isDiscarded()) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
 
       // Detect best supported mimeType for this device
       const mimeTypes = [
@@ -3783,6 +3469,7 @@ function App() {
       mediaRecorder.onstop = async () => {
         // Stop all tracks to release the microphone
         stream.getTracks().forEach(track => track.stop());
+        if (isDiscarded()) return;
 
         console.log('Picture recording stopped. Chunks:', audioChunksRef.current.length,
           'Total size:', audioChunksRef.current.reduce((sum, c) => sum + c.size, 0));
@@ -3812,6 +3499,7 @@ function App() {
           const rms = Math.sqrt(sumSquares / channelData.length);
           console.log('Picture audio RMS volume:', rms);
           audioCtx.close();
+          if (isDiscarded()) return;
 
           // RMS below 0.01 means effectively silence
           if (rms < 0.01) {
@@ -3832,7 +3520,7 @@ function App() {
           console.log('Picture base64 audio length:', base64Audio?.length);
 
           // Send to backend for transcription
-          await processPictureAudio(base64Audio);
+          await processPictureAudio(base64Audio, isDiscarded);
         };
         reader.readAsDataURL(audioBlob);
       };
@@ -3850,6 +3538,7 @@ function App() {
             if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
               mediaRecorderRef.current.stop();
               setPictureRecording(false);
+              setPictureCheckingAnswer(true);
             }
             clearInterval(pictureTimerRef.current);
           }
@@ -3884,7 +3573,8 @@ function App() {
   };
 
   // Process audio and check against vocab
-  const processPictureAudio = async (audioBase64) => {
+  const processPictureAudio = async (audioBase64, isDiscarded) => {
+    if (isDiscarded()) return;
     if (!audioBase64 || audioBase64.length > MAX_AUDIO_BASE64_LENGTH) {
       setSpeechError("Recording is too long. Please try a shorter recording.");
       setPictureCheckingAnswer(false);
@@ -3911,6 +3601,8 @@ function App() {
           }
         }
       );
+
+      if (isDiscarded()) return;
 
       // Clear analysis timer
       if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
@@ -4067,6 +3759,8 @@ function App() {
       }
     } catch (err) {
       console.error("Error processing picture audio:", err);
+      if (isDiscarded()) return;
+      if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
       setSpeechError("Error processing audio");
       setPictureCheckingAnswer(false);
     }
@@ -4100,73 +3794,50 @@ function App() {
     setLoadingAiFeedback(false);
   };
 
-  function exitPictureToHome(skipConfirm = false) {
-    const inProgress = picturePhase === "picture" || picturePhase === "recording" || picturePhase === "feedback";
-    if (!skipConfirm && inProgress) {
-      showConfirm({
-        title: 'Exit Practice?',
-        message: 'Your progress will be lost if you leave now.',
-        variant: 'warning',
-        confirmLabel: 'Exit',
-        onConfirm: () => { setPracticeMode(null); resetPictureDescribeFlow(); },
-      });
-      return;
+  function cancelPictureRecording() {
+    pictureSessionRef.current += 1;
+    if (pictureTimerRef.current) { clearInterval(pictureTimerRef.current); pictureTimerRef.current = null; }
+    if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
+    if (mediaRecorderRef.current?.state && mediaRecorderRef.current.state !== 'inactive') {
+      try { mediaRecorderRef.current.stop(); } catch { /* already stopped */ }
     }
+    setPictureRecording(false);
+    setPictureCheckingAnswer(false);
+    setPictureRecordingTime(0);
+  }
+
+  function exitPictureToHome() {
+    setTransitionDirection("back");
     setPracticeMode(null);
     resetPictureDescribeFlow();
   }
 
-  // Step-back navigation through the Picture of the Day flow.
-  // Each phase backs up to the previous screen instead of ejecting the entire
-  // flow. Phases with active recording / submitted work warn before discarding.
-  // NOTE: this function reads phase / recording state via closure. The Capacitor
-  // hardware-back listener is registered once at mount, so it must call this
-  // through `pictureBackOneStepRef.current` (set below) — otherwise it captures
-  // first-render state and silently exits the flow before any confirm shows.
+  // Step back through Picture of the Day one screen at a time. Work that would
+  // be lost asks first.
   function pictureBackOneStep() {
+    if (!activePictureLesson || loadingPictureLessons) return exitPictureToHome();
+    const showWords = () => {
+      setSpeechError("");
+      setTransitionDirection("back");
+      setPicturePhase("vocab");
+    };
     switch (picturePhase) {
-      case "lessons":
-        // top of the flow — exit Picture of the Day back to the practice menu
-        setPracticeMode(null);
-        resetPictureDescribeFlow();
-        return;
-      case "intro":
-        setTransitionDirection("back");
-        setPicturePhase("lessons");
-        setActivePictureLesson(null);
-        setPictureVocab([]);
-        setPictureVocabIndex(0);
-        return;
       case "vocab":
         setTransitionDirection("back");
-        setPicturePhase("intro");
+        if (pictureVocabIndex > 0) setPictureVocabIndex((index) => Math.max(0, index - 1));
+        else setPicturePhase("intro");
         return;
-      case "picture": {
-        // If the user is mid-recording or mid-evaluation, warn before discarding.
-        if (pictureRecording || pictureCheckingAnswer) {
-          showConfirm({
-            title: 'Stop and go back?',
-            message: 'Your current recording will be discarded.',
-            variant: 'warning',
-            confirmLabel: 'Discard',
-            onConfirm: () => {
-              try { mediaRecorderRef.current?.stop(); } catch { }
-              if (mediaRecorderRef.current?.stream) {
-                mediaRecorderRef.current.stream.getTracks().forEach(t => t.stop());
-              }
-              setPictureRecording(false);
-              setPictureCheckingAnswer(false);
-              if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
-              setTransitionDirection("back");
-              setPicturePhase("intro");
-            },
-          });
-          return;
-        }
-        setTransitionDirection("back");
-        setPicturePhase("intro");
+      case "picture":
+        if (!pictureRecording && !pictureCheckingAnswer) return showWords();
+        showConfirm({
+          title: 'Discard this recording?',
+          message: 'You can record your description again.',
+          variant: 'warning',
+          confirmLabel: 'Discard',
+          cancelLabel: 'Keep it',
+          onConfirm: () => { cancelPictureRecording(); showWords(); },
+        });
         return;
-      }
       case "silence":
       case "not_arabic":
       case "too_short":
@@ -4174,28 +3845,23 @@ function App() {
         setPicturePhase("picture");
         return;
       case "feedback":
-        // They've already submitted — warn before throwing the feedback away.
         showConfirm({
-          title: 'Leave feedback?',
-          message: 'Your feedback for this attempt will be lost.',
+          title: 'Leave your feedback?',
+          message: "You won't be able to see it again.",
           variant: 'warning',
           confirmLabel: 'Leave',
-          onConfirm: () => { setPracticeMode(null); resetPictureDescribeFlow(); },
+          cancelLabel: 'Stay',
+          onConfirm: exitPictureToHome,
         });
         return;
-      case "completed":
       default:
-        setPracticeMode(null);
-        resetPictureDescribeFlow();
+        exitPictureToHome();
     }
   }
 
-  // Keep the ref pointing at the latest pictureBackOneStep so listeners
-  // registered once at mount (e.g. Capacitor backButton) always invoke the
-  // version that sees the current phase / recording state.
-  pictureBackOneStepRef.current = pictureBackOneStep;
-
   function resetPictureDescribeFlow() {
+    cancelPictureRecording();
+    setSpeechError("");
     setPicturePhase("lessons");
     setActivePictureLesson(null);
     setPictureVocab([]);
@@ -4236,6 +3902,8 @@ function App() {
 
   // Challenge mic helpers — actually evaluate via Gemini
   const startChallengeRecording = async (stepIdx) => {
+    const session = pictureSessionRef.current;
+    const isDiscarded = () => session !== pictureSessionRef.current;
     try {
       const granted = await ensureMicPermission();
       if (!granted) {
@@ -4243,12 +3911,17 @@ function App() {
         return;
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isDiscarded()) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
       challengeStreamRef.current = stream;
       const recorder = new MediaRecorder(stream);
       challengeRecorderRef.current = recorder;
       const chunks = [];
       recorder.ondataavailable = (e) => chunks.push(e.data);
       recorder.onstop = async () => {
+        if (isDiscarded()) return;
         const blob = new Blob(chunks, { type: 'audio/webm' });
 
         // Check audio volume — detect silence before sending to AI
@@ -4822,6 +4495,10 @@ function App() {
       enterSound.play();
     } catch (e) { /* sound not available */ }
 
+    // Ignore content that arrives after the user has moved on.
+    const request = ++lessonRequestRef.current;
+    const isStale = () => request !== lessonRequestRef.current;
+
     const endTransition = beginTransition(350);
     setTransitionDirection("forward");
 
@@ -4878,6 +4555,7 @@ function App() {
 
           if (!resolvedPrebookItems.length) {
             resolvedPrebookItems = await loadPrebookItemsForLesson(lesson);
+            if (isStale()) return;
           }
 
           setPrebookItems(resolvedPrebookItems);
@@ -4900,11 +4578,13 @@ function App() {
           .select("id, question_type, prompt_text, order")
           .eq("lesson_id", lesson.id)
           .order("order", { ascending: true });
+        if (isStale()) return;
 
         if (qError) throw qError;
 
         // Load questions with options in batch
         const questionsWithOptions = await attachOptionsToQuestions(qData || []);
+        if (isStale()) return;
 
         setQuestions(questionsWithOptions);
 
@@ -4914,6 +4594,7 @@ function App() {
           .select("*")
           .eq("lesson_id", lesson.id)
           .order("order", { ascending: true });
+        if (isStale()) return;
 
         if (vocabErr) {
           console.error("Error loading vocab:", vocabErr);
@@ -4928,6 +4609,7 @@ function App() {
           .select("*")
           .eq("lesson_id", lesson.id)
           .order("order", { ascending: true });
+        if (isStale()) return;
 
         if (explErr) {
           console.error("Error loading explanations:", explErr);
@@ -4942,6 +4624,7 @@ function App() {
           .select("*")
           .eq("lesson_id", lesson.id)
           .order("order_index", { ascending: true });
+        if (isStale()) return;
 
         if (!notesErr) {
           setGrammarNotes(notes || []);
@@ -4956,6 +4639,7 @@ function App() {
           .select('*')
           .eq('lesson_id', lesson.id)
           .order('order_index', { ascending: true });
+        if (isStale()) return;
 
         if (!speakingError) {
           setSpeakingExercises(speakingData || []);
@@ -4993,6 +4677,7 @@ function App() {
             `)
             .eq("lesson_id", lesson.id)
             .order("order_index", { ascending: true });
+          if (isStale()) return;
 
           if (blocksErr) {
             console.error("Error loading lesson blocks:", blocksErr);
@@ -5011,6 +4696,7 @@ function App() {
         if (lesson.lesson_format === 'prebook') {
           try {
             const pbItems = await loadPrebookItemsForLesson(lesson);
+            if (isStale()) return;
             setPrebookItems(pbItems || []);
             setPrebookLoadError((pbItems || []).length ? '' : 'This lesson has no items yet.');
           } catch (pbErr) {
@@ -5024,6 +4710,7 @@ function App() {
       }
     } catch (err) {
       console.error("Error opening lesson:", err);
+      if (isStale()) return;
       setQuestions([]);
       setVocabItems([]);
       setExplanations([]);
@@ -5034,7 +4721,7 @@ function App() {
         setPrebookLoadError('Failed to load lesson content.');
       }
     } finally {
-      setLoadingQuestions(false);
+      if (!isStale()) setLoadingQuestions(false);
       endTransition(); // ✅ end overlay once data work is done
     }
   }
@@ -5052,7 +4739,8 @@ function App() {
     setLoadingPrebookItems(false);
     setPrebookLoadError('');
     setPracticeMode(null);
-    setActiveTab("home");
+    lessonRequestRef.current += 1;
+    setLoadingQuestions(false);
 
     endTransition();
   }
@@ -5076,6 +4764,7 @@ function App() {
 
     if (error) {
       console.error("Error saving progress:", error);
+      showInfoToast("Your progress couldn't be saved. Check your connection.", 'solar:danger-triangle-bold');
     } else {
       setLessonProgress((prev) => {
         const existingIndex = prev.findIndex(
@@ -5287,5613 +4976,2112 @@ function App() {
     setHasAnswered(false);
   }
 
-  function HeartsBar() {
-    // Single heart that degrades as lives are lost (5 lives total)
-    // hearts: 5 = full, 4 = small crack, 3 = cracked, 2 = breaking, 1 = almost broken, 0 = broken
-    const getHeartState = () => {
-      if (hearts >= 5) return { emoji: "❤️", className: "heart-full" };
-      if (hearts === 4) return { emoji: "💔", className: "heart-cracked-1" };
-      if (hearts === 3) return { emoji: "💔", className: "heart-cracked-2" };
-      if (hearts === 2) return { emoji: "💔", className: "heart-cracked-3" };
-      if (hearts === 1) return { emoji: "💔", className: "heart-cracked-4" };
-      return { emoji: "🖤", className: "heart-broken" };
-    };
+  const completedLessonCount = allLessons.filter((lesson) => isLessonCompleted(lesson.id)).length;
 
-    const heartState = getHeartState();
+  // ---------- NAVIGATION HELPERS ----------
 
+  // Wraps a click handler with the app's tap sound / vibration.
+  const tap = (action) => (event) => { triggerHaptic(); action?.(event); };
+
+  const goHome = () => {
+    setTransitionDirection("back");
+    setPracticeMode(null);
+  };
+  const openStreaks = tap(() => setShowStreaksPage(true));
+  const openMyPosts = tap(() => { setShowMyPosts(true); loadMyPosts(); });
+  const navigateToTab = (tab) => {
+    switchTab(tab);
+    if (tab === 'community') {
+      if (!dailyExercises) loadDailyExercises();
+      loadCommunityPosts(communityFilter);
+      loadLeaderboard();
+    }
+  };
+
+  // The steps of a book lesson. Steps with no content are skipped.
+  const lessonSteps = [
+    "lesson",
+    ...(grammarNotes.length > 0 ? ["intro_grammar", "grammar"] : []),
+    ...(vocabItems.length > 0 ? ["intro_vocab", "vocab"] : []),
+    ...(speakingExercises.length > 0 ? ["speaking"] : []),
+    ...(explanations.length > 0 ? ["intro_drills", "explain"] : []),
+    ...(activeLesson?.audio_url ? ["relisten"] : []),
+    "pre_quiz",
+  ];
+
+  function goToLessonStep(offset) {
+    const step = lessonSteps[lessonSteps.indexOf(lessonPhase) + offset];
+    if (!step) return;
+    if (isRecording) cancelRecording();
+    audioRef.current?.pause();
+    setAudioPlaying(false);
+    setSpeechFeedback(null);
+    setSpokenText("");
+    setSpeechError("");
+    setTransitionDirection(offset > 0 ? "forward" : "back");
+    if (step === "relisten") {
+      setAudioCompleted(false);
+      setAudioProgress(0);
+      setDialogueAudioStarted(false);
+    }
+    if (step === "lesson") {
+      // Coming back to a story that has already been heard: show all of it.
+      setAudioCompleted(true);
+      setDialogueFinished(true);
+      setShowDialogueReview(true);
+      setDialogueAudioStarted(false);
+      setRevealedCount(Infinity);
+    }
+    setLessonPhase(step);
+  }
+
+  function confirmLeave({ title, message, onLeave }) {
+    showConfirm({ title, message, variant: 'warning', confirmLabel: 'Leave', cancelLabel: 'Stay', onConfirm: onLeave });
+  }
+
+  function lessonBack() {
+    if (quizActive) {
+      if (quizFinished) return backToLessons();
+      return confirmLeave({ title: 'Leave the quiz?', message: "Your answers so far won't be saved.", onLeave: backToLessons });
+    }
+    const previousCard = {
+      grammar: [grammarIndex, setGrammarIndex],
+      vocab: [vocabIndex, setVocabIndex],
+      explain: [explanationIndex, setExplanationIndex],
+    }[lessonPhase];
+    if (previousCard && previousCard[0] > 0) {
+      setTransitionDirection("back");
+      previousCard[1]((index) => Math.max(0, index - 1));
+      return;
+    }
+    if (lessonPhase !== "lesson") return goToLessonStep(-1);
+    if (audioPlaying) {
+      audioRef.current?.pause();
+      setAudioPlaying(false);
+    }
+    confirmLeave({ title: 'Leave this lesson?', message: "Your progress in this lesson won't be saved.", onLeave: backToLessons });
+  }
+
+  function wotdBack() {
+    setTransitionDirection("back");
+    if (currentWotd && wotdPhase === "examples") {
+      if (wotdExampleIndex > 0) setWotdExampleIndex((index) => Math.max(0, index - 1));
+      else setWotdPhase("word");
+    } else if (currentWotd && wotdPhase === "word") {
+      setWotdPhase("intro");
+    } else {
+      goHome();
+      resetWotdFlow();
+    }
+  }
+
+  function exerciseBack() {
+    if (isRecording) cancelRecording();
+    cleanupPreviewAudio();
+    setCommunityTypedAnswer('');
+    setRecordedAudio(null);
+    setSpeechError('');
+    if (activeExerciseType === 'daily_question' || activeExerciseIndex === null) {
+      setActiveExerciseType(null);
+      communityExerciseRef.current = false;
+    }
+    setActiveExerciseIndex(null);
+  }
+
+  const closeReportModal = () => {
+    setShowReportModal(false);
+    setReportTarget(null);
+    setReportReason('');
+  };
+
+  // One definition of "back" for the Android button, the browser button and
+  // every arrow on screen: the innermost thing that is open closes first.
+  // Returns null only at the top level, where back leaves the app.
+  function getBackAction() {
+    if (forceUpdate || showSplash) return null;
+    if (isPasswordRecovery || !user) {
+      if (!isPasswordRecovery && (authForgotMode || authMode !== 'signin')) {
+        return () => { setAuthForgotMode(false); setAuthMode('signin'); setAuthError(''); setResetSent(false); };
+      }
+      return null;
+    }
+
+    if (confirmModal) return () => setConfirmModal(null);
+    if (limitModal) return () => setLimitModal(null);
+    if (showReportModal) return closeReportModal;
+    if (showReportProblem) return () => { if (!reportProblemSubmitting) setShowReportProblem(false); };
+    if (showSignOutConfirm) return () => setShowSignOutConfirm(false);
+    if (showProfileSetup && userProfile) return () => setShowProfileSetup(false);
+    if (showExitSheet) return () => setShowExitSheet(false);
+
+    if (activeLesson?.lesson_format === 'prebook') return () => (childBackRef.current || backToLessons)();
+    if (activeLesson) return lessonBack;
+    if (activeSpeakingLesson) {
+      return () => {
+        if (speakingLessonComplete || currentSpeakingItemIndex === 0) backToSpeakingLessons();
+        else confirmLeave({ title: 'Leave this practice?', message: "Your progress in this practice won't be saved.", onLeave: backToSpeakingLessons });
+      };
+    }
+    if (scenarioPhase) return () => (childBackRef.current || (() => setScenarioPhase(false)))();
+    if (practiceMode === "wotd") return wotdBack;
+    if (practiceMode === "picture-describe") {
+      return showPictureHint ? () => setShowPictureHint(false) : pictureBackOneStep;
+    }
+    if (practiceMode) return goHome;
+
+    if (showStreaksPage) return () => setShowStreaksPage(false);
+    if (showTeacherStudentPosts) return () => setShowTeacherStudentPosts(false);
+    if (showTeacherDashboard) return () => setShowTeacherDashboard(false);
+    if (showMyPosts) return () => setShowMyPosts(false);
+    if (showLeaderboard) return () => setShowLeaderboard(false);
+
+    if (activeTab === 'community' && communityView !== 'feed') return closePostDetail;
+    if (activeTab === 'community' && activeExerciseType) return exerciseBack;
+    if (showGoalPicker && activeTab === 'home') return () => setShowGoalPicker(false);
+    if (activeTab !== 'home') return () => switchTab('home');
+    return null;
+  }
+
+  const backAction = getBackAction();
+  const goBack = tap(() => backAction?.());
+
+  // Keep the listeners (registered once) on the current action, and keep one
+  // browser-history entry open while there is something to go back to.
+  useLayoutEffect(() => {
+    backActionRef.current = backAction;
+    canExitRef.current = !!user && !forceUpdate && !showSplash;
+    if (Capacitor.isNativePlatform()) return;
+    const guarded = !!window.history.state?.appGuard;
+    if (backAction && !guarded) {
+      window.history.pushState({ appGuard: true }, '');
+    } else if (!backAction && guarded && !ignorePopRef.current) {
+      ignorePopRef.current = true;
+      window.history.back();
+    }
+  });
+
+  // ---------- SHARED SCREEN PIECES ----------
+
+  const goingBack = transitionDirection === "back";
+
+  function renderSpeechFeedback({ expected } = {}) {
+    if (!speechFeedback) return null;
+    const tone = speechFeedback.includes('Good') ? 'success' : speechFeedback.includes('Almost') ? 'primary' : 'danger';
     return (
-      <div className="heart-indicator">
-        <span className={`heart-single ${heartState.className}`}>
-          {heartState.emoji}
-        </span>
-        <span className="heart-count">{toArabicNum(hearts)}</span>
+      <div className={`ui-callout is-${tone}`} role="status">
+        <strong>{speechFeedback}</strong>
+        {spokenText && <><p>You said</p><p dir="rtl" lang="ar">{spokenText}</p></>}
+        {expected && <><p>Expected</p><p dir="rtl" lang="ar">{expected}</p></>}
       </div>
     );
   }
 
-  function ProfileMenu() {
+  const recordingLabel = isRecording
+    ? recordingCountdown != null ? `Recording… ${formatAudioTime(recordingCountdown)} left` : 'Recording… tap to stop'
+    : null;
+
+  function renderPostAudio(id, audioUrl) {
+    if (!audioUrl) return null;
+    const isCurrent = playingPostId === id;
     return (
-      <div className="profile-menu-container">
-        <button
-          className="profile-icon-btn"
-          onClick={() => { triggerHaptic(); setShowProfileMenu(!showProfileMenu); }}
-          aria-label="Profile menu"
-        >
-          <span className="profile-icon">👤</span>
-        </button>
-
-        {showProfileMenu && (
-          <>
-            <div
-              className="profile-menu-backdrop"
-              onClick={() => { triggerHaptic(); setShowProfileMenu(false); }}
-            />
-            <div className="profile-menu-dropdown">
-              <button
-                className="profile-menu-item"
-                onClick={() => {
-                  triggerHaptic();
-                  setShowProfileMenu(false);
-                  setShowSignOutConfirm(true);
-                }}
-              >
-                Sign out
-              </button>
-            </div>
-          </>
-        )}
-
-        {showSignOutConfirm && (
-          <div className="modal-overlay" onClick={() => { triggerHaptic(); setShowSignOutConfirm(false); }}>
-            <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-              <h3 className="modal-title">Sign out?</h3>
-              <p style={{ color: "var(--text-light)", marginBottom: "1.5rem" }}>
-                Are you sure you want to sign out?
-              </p>
-              <div className="modal-actions">
-                <button
-                  className="btn-outline"
-                  onClick={() => { triggerHaptic(); setShowSignOutConfirm(false); }}
-                  style={{ flex: 1 }}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="btn-primary"
-                  onClick={() => {
-                    triggerHaptic();
-                    setShowSignOutConfirm(false);
-                    handleSignOut();
-                  }}
-                  style={{ flex: 1, background: "var(--red)", boxShadow: "0 4px 0 var(--red-dark)" }}
-                >
-                  Sign out
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  // ---------- FORCE UPDATE SCREEN ----------
-
-  if (forceUpdate) {
-    return (
-      <div style={{
-        position: 'fixed', inset: 0, zIndex: 99999,
-        background: '#0D1B2A',
-        display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-        padding: '2rem', textAlign: 'center', fontFamily: 'inherit',
-      }}>
-        <img src="/clemency-icon.png" alt="Clemency House" style={{ width: 160, height: 160, objectFit: 'contain', marginBottom: '2.5rem', filter: 'brightness(1.6)' }} />
-        <h1 style={{ fontSize: '1.5rem', fontWeight: 700, color: '#F8F9FA', marginBottom: '0.75rem' }}>Update Required</h1>
-        <p style={{ fontSize: '1rem', color: '#A3B1C6', lineHeight: 1.6, maxWidth: 320, marginBottom: '2.5rem' }}>
-          A new version of Ihya Arabic App is available. Please update to continue using the app.
-        </p>
-        <button
-          onClick={() => { window.open(forceUpdate.update_url || ANDROID_DOWNLOAD_URL, '_system'); }}
-          className="btn-primary"
-          style={{ padding: '1rem 2.5rem', fontSize: '1.1rem' }}
-        >
-          Download Update
-        </button>
-      </div>
-    );
-  }
-
-  // ---------- SPLASH SCREEN ----------
-
-  if (showSplash) {
-    return <SplashScreen />;
-  }
-
-  // ---------- AUTHENTICATION ----------
-  if (isPasswordRecovery || !user) {
-    const mode = isPasswordRecovery ? 'recovery' : authForgotMode ? 'forgot' : authMode;
-    return (
-      <AuthScreen key={mode} mode={mode}
-        email={authEmail} setEmail={setAuthEmail}
-        password={isPasswordRecovery ? newPassword : authPassword}
-        setPassword={isPasswordRecovery ? setNewPassword : setAuthPassword}
-        confirmPassword={newPasswordConfirm} setConfirmPassword={setNewPasswordConfirm}
-        showPassword={showPassword} setShowPassword={setShowPassword}
-        error={authError}
-        success={isPasswordRecovery && recoverySuccess ? 'Password updated. Returning to your lessons…' : resetSent ? 'Reset link sent! Check your email.' : ''}
-        onSubmit={isPasswordRecovery ? handleSetNewPassword : authForgotMode ? handleForgotPassword : authMode === 'signin' ? handleSignIn : handleSignUp}
-        onModeChange={nextMode => {
-          triggerHaptic();
-          setAuthForgotMode(nextMode === 'forgot');
-          if (nextMode !== 'forgot') setAuthMode(nextMode);
-          setAuthError('');
-          setResetSent(false);
-          setShowPassword(false);
-        }}
+      <AudioPlayer
+        playing={isCurrent}
+        progress={isCurrent ? comAudioProgress : 0}
+        time={isCurrent ? formatAudioTime(comAudioTime) : '0:00'}
+        duration={isCurrent && comAudioDuration ? formatAudioTime(comAudioDuration) : 'Listen'}
+        onToggle={tap(() => playCommunityAudio(id, audioUrl))}
+        onSeek={(value) => seekCommunityAudio(value, id)}
       />
     );
   }
 
-  // ---------- STREAKS PAGE ----------
-  if (showStreaksPage) {
-    // Generate last 30 days (anchored to UK time)
-    const todayStr = getUkDateString();
-    const [ty, tm, td] = todayStr.split('-').map(Number);
-    const todayUtcAnchor = Date.UTC(ty, tm - 1, td);
-    const daysInMonth = 30;
-    const calendarDays = Array.from({ length: daysInMonth }, (_, i) => {
-      return new Date(todayUtcAnchor - (daysInMonth - 1 - i) * 86400000);
+  function renderRecordingPreview(onDiscard) {
+    return (
+      <AudioPlayer
+        playing={previewPlaying}
+        progress={previewProgress}
+        time={formatAudioTime(previewTime)}
+        duration={previewDuration ? formatAudioTime(previewDuration) : '0:00'}
+        onToggle={tap(playPreviewAudio)}
+        onSeek={seekPreviewAudio}
+        trailing={<IconButton icon="solar:trash-bin-trash-bold" label="Delete recording" tone="quiet" onClick={tap(() => { cleanupPreviewAudio(); setRecordedAudio(null); onDiscard?.(); })} />}
+      />
+    );
+  }
+
+  const deletePost = (postId) => tap((event) => {
+    event.stopPropagation();
+    showConfirm({
+      title: 'Delete post?',
+      message: "It will be removed for everyone. This can't be undone.",
+      onConfirm: () => moderateCommunityItem({ targetType: 'post', targetId: postId, reason: 'Admin removed community post' }),
     });
+  });
+
+  const postSummary = (post, { clamp = false } = {}) => (
+    <div className="post-body">
+      <ActivityBadge type={post.activity_type} />
+      {post.prompt_text && <p dir="auto" className={clamp ? 'line-clamp-2' : undefined}>{post.prompt_text}</p>}
+      {post.answer_text && <p dir="rtl" lang="ar" className={`post-answer ${clamp ? 'line-clamp-3' : ''}`}>{post.answer_text}</p>}
+    </div>
+  );
+
+  // ---------- HOME TAB ----------
+
+  function renderHome() {
+    // Finish one stage before suggesting a lesson from the next.
+    const stageOrder = new Map(stages.map((stage, index) => [stage.id, index]));
+    const byOrder = [...allLessons].sort((a, b) =>
+      (stageOrder.get(a.stage_id) ?? stages.length) - (stageOrder.get(b.stage_id) ?? stages.length) || (a.order ?? 0) - (b.order ?? 0));
+    const incomplete = byOrder.filter((lesson) => !isLessonCompleted(lesson.id));
+    const nextLesson = incomplete.find((lesson) => lesson.lesson_format !== 'prebook' && isStageUnlocked(lesson.stage_id)) || incomplete[0];
+    const nextStage = nextLesson && stages.find((stage) => stage.id === nextLesson.stage_id);
+    const stageProgress = nextStage ? getStageProgress(nextStage.id) : null;
+    const minutesSpent = Math.floor(dailySecondsSpent / 60);
+    const goalProgress = Math.min(minutesSpent / dailyGoalMinutes, 1);
+    const alreadyDone = () => showInfoToast('Already completed today. Come back tomorrow!', 'solar:check-circle-bold');
 
     return (
-      <div className={`min-h-screen bg-background text-foreground font-sans ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-        {/* Header */}
-        <header className="px-6 pt-12 pb-6 flex items-center justify-between sticky top-0 z-20 bg-background backdrop-blur-xl">
-          <button
-            className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center"
-            onClick={() => { triggerHaptic(); setTransitionDirection("back"); setShowStreaksPage(false); }}
-          >
-            <MdArrowBackIosNew className="text-foreground" />
-          </button>
-          <h1 className="font-heading text-lg font-bold">Streaks</h1>
-          <div className="w-10" />
-        </header>
+      <>
+        <TabHeader
+          eyebrow={<p className="ui-greeting" lang="ar">مرحباً</p>}
+          title={userProfile?.display_name || user.email?.split("@")[0] || "Explorer"}
+        >
+          <Button variant="tint" size="sm" icon="solar:fire-bold" onClick={openStreaks} aria-label={`${currentStreak} day streak. Open streaks`}>
+            {currentStreak}
+          </Button>
+        </TabHeader>
 
-        <main className="px-6 space-y-8 pb-12">
-          {/* Hero */}
-          <section className="flex flex-col items-center text-center py-6">
-            <div className="relative mb-4">
-              <div className="w-24 h-24 rounded-full bg-primary/20 flex items-center justify-center border-2 border-primary/30">
-                <Icon icon="solar:flame-bold" className="text-primary text-5xl" />
-              </div>
-              <div className="absolute inset-0 rounded-full bg-primary/10 blur-xl -z-10" />
+        <main className="ui-tab-main is-home">
+          {nextLesson ? (
+            <section className="home-next">
+              <img src={nextLesson.cover_image_url || nextStage?.cover_image_url || '/stage-cover-1.webp'} alt="" />
+              <p className="ui-eyebrow">Up next{nextStage ? ` · ${nextStage.name || nextStage.title}` : ''}</p>
+              <h2>{nextLesson.title}</h2>
+              {stageProgress && (
+                <div className="home-progress-row">
+                  <ProgressBar value={stageProgress.percent} label="Stage progress" />
+                  <span>{stageProgress.completed}/{stageProgress.total}</span>
+                </div>
+              )}
+              <Button block trailingIcon="solar:alt-arrow-right-linear" onClick={() => { setPracticeMode("book"); openLesson(nextLesson); }}>
+                Continue learning
+              </Button>
+            </section>
+          ) : allLessons.length > 0 && (
+            <section className="ui-card is-row">
+              <IconTile icon="solar:cup-star-bold" tone="success" />
+              <div className="ui-grow"><h3>Every lesson complete</h3><p>Keep your Arabic fresh with today's practice.</p></div>
+            </section>
+          )}
+
+          <section className="ui-section">
+            <div className="ui-grid-2">
+              <button type="button" className="ui-card ui-stat" aria-expanded={showGoalPicker} onClick={tap(() => setShowGoalPicker(!showGoalPicker))}>
+                <span className="home-ring" aria-hidden="true">
+                  <svg viewBox="0 0 80 80" fill="none" strokeWidth="7">
+                    <circle cx="40" cy="40" r="35" stroke="var(--muted)" />
+                    <circle cx="40" cy="40" r="35" stroke={goalProgress >= 1 ? "var(--green)" : "var(--primary)"} strokeLinecap="round" pathLength="100" strokeDasharray={`${goalProgress * 100} 100`} opacity={goalProgress > 0 ? 1 : 0} />
+                  </svg>
+                  <span>{goalProgress >= 1 ? <Icon icon="solar:check-circle-bold" /> : minutesSpent}</span>
+                </span>
+                <span><strong>{goalProgress >= 1 ? 'Done' : `${dailyGoalMinutes} min`}</strong><small>Daily goal</small></span>
+              </button>
+              <StatTile icon="solar:book-bookmark-bold" tone="accent" value={`${completedLessonCount}/${allLessons.length}`} label="Lessons done" onClick={tap(() => navigateToTab('courses'))} />
             </div>
-            <h1 className="font-heading text-6xl font-bold text-primary">{currentStreak}</h1>
-            <p className="font-heading text-xl font-bold mt-1">Day Streak!</p>
-            <p className="text-sm text-muted-foreground mt-2">
-              {currentStreak > 0 ? "You're on fire! Practice tomorrow to keep it going." : "Start a lesson today to begin your streak!"}
-            </p>
+            {showGoalPicker && (
+              <div className="ui-card">
+                <SectionTitle title="Daily goal"><span>Minutes a day</span></SectionTitle>
+                <div className="goal-options">
+                  {[5, 10, 15, 20, 30].map(mins => (
+                    <button
+                      key={mins}
+                      type="button"
+                      className="ui-chip"
+                      aria-pressed={dailyGoalMinutes === mins}
+                      onClick={tap(() => {
+                        setDailyGoalMinutes(mins);
+                        setShowGoalPicker(false);
+                        showInfoToast(`Daily goal set to ${mins} minutes`, 'solar:check-circle-bold');
+                        supabase.from('user_daily_stats').update({ daily_goal_minutes: mins })
+                          .eq('user_id', user.id).eq('date', getUkDateString())
+                          .then(({ error }) => { if (error) console.error('Error updating daily goal in DB', error); });
+                      })}
+                    >
+                      {mins}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
 
-          {/* Stats */}
-          <section className="grid grid-cols-2 gap-4">
-            <div className="bg-card rounded-3xl p-5 border border-border/50 flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-blue/10 flex items-center justify-center">
-                <Icon icon="solar:history-bold" className="text-blue text-2xl" />
-              </div>
-              <div>
-                <span className="text-2xl font-bold">{longestStreak}</span>
-                <p className="text-xs text-muted-foreground font-medium">Longest Streak</p>
-              </div>
-            </div>
-            <div className="bg-card rounded-3xl p-5 border border-border/50 flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-green/10 flex items-center justify-center">
-                <Icon icon="solar:calendar-date-bold" className="text-green text-2xl" />
-              </div>
-              <div>
-                <span className="text-2xl font-bold">{totalDays}</span>
-                <p className="text-xs text-muted-foreground font-medium">Total Days</p>
-              </div>
+          <section className="ui-section is-full">
+            <SectionTitle title="Today's practice" />
+            {scenarioData && (
+              <button
+                type="button"
+                className="ui-card is-row"
+                onClick={tap(() => {
+                  if (scenarioCompleted) return alreadyDone();
+                  setTransitionDirection("forward");
+                  setScenarioPhase(true);
+                })}
+              >
+                <IconTile size="lg">{scenarioData.emoji}</IconTile>
+                <span className="ui-grow">
+                  <span className="ui-eyebrow">Daily conversation</span>
+                  <h3>{scenarioData.title}</h3>
+                  {scenarioData.titleAr && <p className="ui-arabic" lang="ar">{scenarioData.titleAr}</p>}
+                </span>
+                {scenarioCompleted ? <Badge tone="success" icon="solar:check-circle-bold">Done</Badge> : <Icon icon="solar:alt-arrow-right-linear" className="ui-chevron" />}
+              </button>
+            )}
+            <div className="ui-grid-2">
+              <button type="button" className="home-tile" onClick={tap(() => { setTransitionDirection("forward"); setPracticeMode("wotd"); loadWordOfTheDay(); })}>
+                <img src="/images/wotd.webp" alt="" fetchPriority="high" decoding="async" />
+                <IconTile icon="solar:sun-bold" />
+                <strong>Word of the Day</strong>
+                <small>Learn one new phrase</small>
+              </button>
+              <button
+                type="button"
+                className={`home-tile ${pictureCompleted ? 'is-done' : ''}`}
+                onClick={tap(() => {
+                  if (pictureCompleted) return alreadyDone();
+                  setTransitionDirection("forward");
+                  setPracticeMode("picture-describe");
+                  loadPictureOfTheDay();
+                })}
+              >
+                {picturePreviewUrl && <img src={picturePreviewUrl} alt="" className="is-hidden-answer" />}
+                <IconTile icon="solar:gallery-bold" />
+                <strong>Picture of the Day</strong>
+                <small>Describe what you see</small>
+                {pictureCompleted && <Badge tone="solid" icon="solar:check-circle-bold">Done</Badge>}
+              </button>
             </div>
           </section>
+        </main>
+      </>
+    );
+  }
 
-          {/* Calendar */}
-          <section className="bg-card rounded-3xl p-6 border border-border/50">
-            <h3 className="font-heading text-lg font-bold mb-4">Last 30 Days</h3>
-            <div className="grid grid-cols-7 gap-2">
-              {calendarDays.map((d, i) => {
-                const dateStr = getUkDateString(d);
-                const isToday = dateStr === todayStr;
-                const isActive = activeDaysSet.has(dateStr);
-                return (
-                  <div
-                    key={i}
-                    className={`aspect-square rounded-xl flex items-center justify-center text-xs font-bold transition-all ${isActive
-                      ? 'bg-primary/20 text-primary border border-primary/30'
-                      : 'bg-muted/30 text-muted-foreground border border-border/30'
-                      } ${isToday ? 'ring-2 ring-primary' : ''}`}
-                  >
-                    {isActive ? (
-                      <Icon icon="solar:flame-bold" className="text-lg" />
+  // ---------- COURSES TAB ----------
+
+  function renderCourses() {
+    const coreStages = getCoreStages();
+    const currentStage = coreStages.find((stage) => {
+      const progress = getStageProgress(stage.id);
+      return progress.completed < progress.total;
+    });
+    const fallbackCovers = ['/stage-cover-1.webp', '/stage-cover-2.webp', '/stage-cover-3.webp'];
+
+    return (
+      <>
+        <TabHeader title="Your courses">
+          {currentStage && <Badge icon="solar:star-bold">Stage {coreStages.indexOf(currentStage) + 1}</Badge>}
+        </TabHeader>
+        <main className="ui-tab-main is-courses">
+          {loadingStages && stages.length === 0 ? (
+            <div className="is-full"><Loading label="Loading your courses…" /></div>
+          ) : stages.length === 0 ? (
+            <div className="is-full">
+              <StatusMessage icon="solar:book-bookmark-bold" title="No courses yet" message="Check your connection and open the app again." />
+            </div>
+          ) : stages.map((stage, stageIndex) => {
+            const progress = getStageProgress(stage.id);
+            const isPrebook = isPrebookStage(stage.id);
+            const isUnlocked = isStageUnlocked(stage.id);
+            const isCompleted = progress.total > 0 && progress.completed === progress.total;
+            const isCurrent = !isPrebook && currentStage?.id === stage.id;
+            const isExpanded = expandedStageId === stage.id;
+            const stageLessons = allLessons.filter((lesson) => lesson.stage_id === stage.id).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+            const cover = isPrebook ? '/foundations-banner.webp' : stage.cover_image_url || fallbackCovers[stageIndex] || fallbackCovers[0];
+            const description = isPrebook
+              ? 'Essential words and simple sentences. Start here if you are new to Arabic, or use it as a refresher.'
+              : stage.description;
+
+            return (
+              <section key={stage.id} className={`ui-card is-flush course-card ${isUnlocked ? '' : 'is-locked'} ${isCurrent ? 'is-highlight' : ''}`}>
+                <button type="button" className="course-toggle" aria-expanded={isExpanded} onClick={tap(() => setExpandedStageId(isExpanded ? null : stage.id))}>
+                  <div className="course-cover">
+                    <img src={cover} alt="" loading="lazy" decoding="async" />
+                    {isCompleted ? <Badge tone="solid" icon="solar:check-circle-bold">Completed</Badge>
+                      : !isUnlocked ? <Badge tone="solid" icon="solar:lock-password-bold">Locked</Badge>
+                        : isCurrent ? <Badge tone="solid" icon="solar:play-circle-bold">Current stage</Badge>
+                          : isPrebook ? <Badge tone="solid">For beginners</Badge> : null}
+                  </div>
+                  <div className="course-body">
+                    <h3>{stage.name || stage.title || 'Stage'}</h3>
+                    {description && <p>{description}</p>}
+                    <div className="course-progress">
+                      <ProgressBar value={progress.percent} tone={isCompleted ? 'success' : undefined} label="Course progress" />
+                      <span>{progress.completed}/{progress.total}</span>
+                      <Icon icon="solar:alt-arrow-down-linear" aria-hidden="true" />
+                    </div>
+                  </div>
+                </button>
+
+                {isExpanded && (
+                  <div className="course-lessons">
+                    {!isUnlocked && <p className="ui-lead px-3 py-2">Finish the previous stage to unlock these lessons.</p>}
+                    {stageLessons.length === 0 && <p className="ui-lead px-3 py-2">Lessons are coming soon.</p>}
+                    {stageLessons.map((lesson, lessonIndex) => {
+                      const completed = isLessonCompleted(lesson.id);
+                      const unlocked = isUnlocked && (completed || isLessonUnlocked(stageLessons, lessonIndex, stage.id));
+                      const isNext = unlocked && !completed && stageLessons.findIndex((item) => !isLessonCompleted(item.id)) === lessonIndex;
+                      return (
+                        <button
+                          key={lesson.id}
+                          type="button"
+                          className={`lesson-row ${isNext ? 'is-next' : ''}`}
+                          disabled={!unlocked}
+                          onClick={() => { setPracticeMode("book"); openLesson(lesson); }}
+                        >
+                          <IconTile
+                            tone={completed ? 'success' : isNext ? 'primary' : 'muted'}
+                            icon={completed ? 'solar:check-circle-bold' : isNext ? 'solar:play-circle-bold' : unlocked ? 'solar:document-text-bold' : 'solar:lock-password-bold'}
+                          />
+                          <span className="ui-grow">
+                            <strong>{lessonIndex + 1}. {lesson.title}</strong>
+                            {(completed || isNext) && <small>{completed ? 'Completed' : 'Up next'}</small>}
+                          </span>
+                          {unlocked && <Icon icon="solar:alt-arrow-right-linear" className="ui-chevron" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </main>
+      </>
+    );
+  }
+
+  // ---------- COMMUNITY TAB ----------
+
+  function renderPostDetail() {
+    const post = selectedPost;
+    const isMine = post.user_id === user.id;
+    const topVotes = Math.max(0, ...postCorrections.map((correction) => correction.upvotes || 0));
+    const sendIcon = "solar:plain-bold";
+
+    return (
+      <div className="ui-overlay">
+        <Screen
+          back={goingBack}
+          contentKey={post.id}
+          header={<ScreenHeader title="Post" onBack={goBack} trailing={<>
+            {canManageCommunity && (
+              <IconButton icon="solar:trash-bin-trash-bold" label="Delete post" tone="danger" disabled={moderatingTargetKey === `post_${post.id}`} onClick={deletePost(post.id)} />
+            )}
+            <IconButton icon="solar:flag-linear" label="Report post" onClick={tap(() => { setReportTarget({ type: 'post', id: post.id }); setShowReportModal(true); })} />
+          </>} />}
+          footer={(
+            <div className="ui-stack">
+              {speechError && <p className="ui-error" role="alert">{speechError}</p>}
+              <div className="flex items-center gap-2">
+                {correctionInputMode === 'text' ? (
+                  <>
+                    <IconButton icon="solar:microphone-3-bold" label="Speak your correction instead" className="is-large" onClick={tap(() => setCorrectionInputMode('record'))} />
+                    <input
+                      type="text"
+                      dir="auto"
+                      className="ui-field ui-grow"
+                      aria-label="Your correction"
+                      placeholder="Add a correction…"
+                      value={correctionText}
+                      onChange={(e) => setCorrectionText(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' && correctionText.trim() && !submittingCorrection) { triggerHaptic(); submitCorrection(post.id); } }}
+                    />
+                    <Button className="is-send" aria-label="Send correction" icon={sendIcon} loading={submittingCorrection} disabled={!correctionText.trim()} onClick={tap(() => submitCorrection(post.id))} />
+                  </>
+                ) : (
+                  <>
+                    <IconButton icon="solar:pen-bold" label="Type your correction instead" className="is-large" disabled={isRecording} onClick={tap(() => setCorrectionInputMode('text'))} />
+                    <div className="ui-grow">
+                      {recordedAudio
+                        ? renderRecordingPreview(() => { correctionRecordingRef.current = false; communityExerciseRef.current = false; })
+                        : <p className="ui-lead text-center">{recordingLabel || 'Tap to record your feedback'}</p>}
+                    </div>
+                    {recordedAudio ? (
+                      <Button className="is-send" aria-label="Send voice correction" icon={sendIcon} loading={submittingCorrection} onClick={tap(() => submitCorrection(post.id, recordedAudio))} />
                     ) : (
-                      <span>{d.getDate()}</span>
+                      <MicButton small recording={isRecording} onClick={tap(() => {
+                        if (isRecording) return stopRecording();
+                        communityExerciseRef.current = true;
+                        correctionRecordingRef.current = true;
+                        startRecording();
+                      })} />
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        >
+          <article className="ui-card">
+            <div className="post-head">
+              <span className="ui-avatar" aria-hidden="true">{post.profiles?.avatar_url || '😊'}</span>
+              <div className="ui-grow"><strong>{post.profiles?.display_name || 'Learner'}</strong><small>{getTimeAgo(post.created_at)}</small></div>
+            </div>
+            {postSummary(post)}
+            {post.audio_url && <div className="mt-4">{renderPostAudio(post.id, post.audio_url)}</div>}
+          </article>
+
+          <SectionTitle title={postCorrections.length > 0 && !loadingCorrections ? `Corrections (${postCorrections.length})` : 'Corrections'}>
+            {isMine && !loadingCorrections && !postCorrections.some((correction) => correction.is_ai) && (
+              <Button variant="tint" size="sm" icon="solar:magic-stick-3-bold" loading={aiFeedbackLoading.has(post.id)} onClick={tap(() => requestAiFeedback(post.id))}>Ask AI tutor</Button>
+            )}
+          </SectionTitle>
+
+          {loadingCorrections ? <Loading compact /> : postCorrections.length === 0 ? (
+            <p className="ui-lead">No corrections yet. {isMine ? 'Ask the AI tutor, or wait for other learners to reply.' : 'Can you help with one?'}</p>
+          ) : postCorrections.map((correction) => {
+            const isBest = topVotes > 0 && postCorrections.length > 1 && correction.upvotes === topVotes;
+            const myVote = userReactions[`corr_${correction.id}`];
+            const ownCorrection = correction.user_id === user.id && !correction.is_ai;
+            const removing = moderatingTargetKey === `correction_${correction.id}` || deletingCorrectionId === correction.id;
+            return (
+              <article key={correction.id} className={`ui-card ${isBest ? 'is-highlight' : ''}`}>
+                <div className="post-head">
+                  <span className="ui-avatar" aria-hidden="true">
+                    {correction.is_ai ? <Icon icon="solar:magic-stick-3-bold" className="text-primary" /> : (correction.profiles?.avatar_url || '😊')}
+                  </span>
+                  <div className="ui-grow">
+                    <strong>{correction.is_ai ? 'AI tutor' : (correction.profiles?.display_name || 'Learner')}</strong>
+                    <small>{correction.is_ai ? 'AI generated · ' : ''}{getTimeAgo(correction.created_at)}</small>
+                  </div>
+                  {isBest && <Badge icon="solar:cup-star-bold">Top</Badge>}
+                </div>
+                <div className="post-body">
+                  <p dir="auto" className="!text-foreground whitespace-pre-line">{correction.correction_text}</p>
+                  {renderPostAudio(correction.id, correction.audio_url)}
+                </div>
+                <div className="flex items-center gap-2 mt-4">
+                  <Button variant="secondary" size="sm" icon="solar:like-bold" aria-label="Helpful" aria-pressed={myVote === 'upvote'} onClick={tap(() => toggleCorrectionVote(correction.id, 'upvote'))}>{correction.upvotes || 0}</Button>
+                  <Button variant="secondary" size="sm" icon="solar:dislike-bold" aria-label="Not helpful" aria-pressed={myVote === 'downvote'} onClick={tap(() => toggleCorrectionVote(correction.id, 'downvote'))}>{correction.downvotes || 0}</Button>
+                  <span className="ui-grow" />
+                  {!correction.is_ai && !ownCorrection && (
+                    <IconButton icon="solar:flag-linear" label="Report correction" tone="quiet" onClick={tap(() => { setReportTarget({ type: 'correction', id: correction.id }); setShowReportModal(true); })} />
+                  )}
+                  {(canManageCommunity || ownCorrection) && (
+                    <IconButton
+                      icon="solar:trash-bin-trash-bold"
+                      label="Delete correction"
+                      tone="danger"
+                      disabled={removing}
+                      onClick={tap(() => showConfirm({
+                        title: 'Delete correction?',
+                        message: canManageCommunity ? "It will be removed for everyone. This can't be undone." : "Your correction will be removed. This can't be undone.",
+                        onConfirm: () => canManageCommunity
+                          ? moderateCommunityItem({ targetType: 'correction', targetId: correction.id, postId: post.id, isAi: correction.is_ai, reason: 'Admin removed correction' })
+                          : deleteMyCorrection(correction.id, post.id),
+                      }))}
+                    />
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </Screen>
+      </div>
+    );
+  }
+
+  const EXERCISES = {
+    daily_question: { title: 'Daily question', hint: 'Answer in Arabic', image: '/images/daily-question.webp', icon: 'solar:question-circle-bold', limit: 1 },
+    read_aloud: { title: 'Read aloud', hint: 'Speak in Arabic', image: '/images/read-aloud.webp', icon: 'solar:microphone-3-bold', limit: 3 },
+    translate: { title: 'Translate', hint: 'English to Arabic', image: '/images/translate.webp', icon: 'solar:pen-bold', limit: 3 },
+  };
+
+  function renderExerciseTile(type, wide = false) {
+    const exercise = EXERCISES[type];
+    const completed = userCompletions[type] || 0;
+    const done = completed >= exercise.limit;
+    return (
+      <button
+        type="button"
+        className={`home-tile challenge-tile ${wide ? 'is-wide' : ''} ${done ? 'is-done' : ''}`}
+        onClick={tap(() => {
+          if (done) return showInfoToast('All done for today. Come back tomorrow!', 'solar:check-circle-bold');
+          if (!dailyExercises) loadDailyExercises();
+          setTransitionDirection("forward");
+          setActiveExerciseType(type);
+          setActiveExerciseIndex(type === 'daily_question' ? 0 : null);
+          setCommunityTypedAnswer('');
+          communityExerciseRef.current = true;
+        })}
+      >
+        <img src={exercise.image} alt="" decoding="async" />
+        <strong>{exercise.title}</strong>
+        <small>{exercise.hint}</small>
+        <Badge tone="solid" icon={done ? 'solar:check-circle-bold' : undefined}>{Math.min(completed, exercise.limit)}/{exercise.limit}</Badge>
+      </button>
+    );
+  }
+
+  function renderExercise() {
+    const isReadAloud = activeExerciseType === 'read_aloud';
+    const isDailyQuestion = activeExerciseType === 'daily_question';
+    const items = isDailyQuestion ? [dailyExercises?.daily_question].filter(Boolean) : dailyExercises?.[activeExerciseType] || [];
+    const item = activeExerciseIndex === null ? null : items[activeExerciseIndex];
+    const isTyping = !isReadAloud && communityInputMode === 'type';
+    const isLoading = loadingExercises || (!dailyExercises && !dailyExercisesError);
+    const exercise = EXERCISES[activeExerciseType];
+
+    let content;
+    let footer = null;
+    if (isLoading) {
+      content = <Loading label="Loading today's exercises…" />;
+    } else if (dailyExercisesError || items.length === 0) {
+      content = (
+        <StatusMessage icon="solar:danger-triangle-bold" title="Nothing to show yet" message={dailyExercisesError || "Today's exercises aren't ready. Please try again soon."}>
+          <Button className="mt-4" onClick={tap(loadDailyExercises)}>Try again</Button>
+        </StatusMessage>
+      );
+    } else if (!item) {
+      content = (
+        <>
+          <p className="ui-lead">{isReadAloud ? 'Pick a sentence, then record yourself reading it.' : 'Pick a sentence to translate into Arabic.'}</p>
+          {items.map((option, index) => {
+            const submitted = completedPrompts.has(isReadAloud ? option.arabic_text : option.english_text);
+            return (
+              <button
+                key={option.id ?? index}
+                type="button"
+                className="ui-card is-row"
+                disabled={submitted}
+                onClick={tap(() => {
+                  setTransitionDirection("forward");
+                  setActiveExerciseIndex(index);
+                  setCommunityTypedAnswer('');
+                  setRecordedAudio(null);
+                })}
+              >
+                <IconTile tone={submitted ? 'success' : 'primary'} icon={submitted ? 'solar:check-circle-bold' : undefined}>{index + 1}</IconTile>
+                <span className="ui-grow">
+                  {isReadAloud && <p dir="rtl" lang="ar" className="post-answer">{stripLeadingSentenceNumber(option.arabic_text)}</p>}
+                  {option.english_text && <p className={isReadAloud ? '' : '!text-foreground'}>{stripLeadingSentenceNumber(option.english_text)}</p>}
+                  {submitted && <Badge tone="success">Submitted</Badge>}
+                </span>
+                {!submitted && <Icon icon="solar:alt-arrow-right-linear" className="ui-chevron" />}
+              </button>
+            );
+          })}
+        </>
+      );
+    } else {
+      content = (
+        <>
+          <PhraseCard
+            size="md"
+            arabic={isDailyQuestion ? item.question_ar : isReadAloud ? stripLeadingSentenceNumber(item.arabic_text) : null}
+            english={isDailyQuestion ? item.question_en : stripLeadingSentenceNumber(item.english_text)}
+          />
+          {!isReadAloud && (
+            <Segmented
+              label="How to answer"
+              value={communityInputMode}
+              onChange={(mode) => { triggerHaptic(); if (isRecording) cancelRecording(); setCommunityInputMode(mode); }}
+              options={[{ value: 'type', label: 'Type', icon: 'solar:pen-bold' }, { value: 'record', label: 'Record', icon: 'solar:microphone-3-bold' }]}
+            />
+          )}
+          {isTyping ? (
+            <div>
+              <textarea
+                dir="rtl"
+                lang="ar"
+                className="ui-field"
+                rows={4}
+                aria-label="Your answer in Arabic"
+                placeholder="اكتب إجابتك هنا..."
+                value={communityTypedAnswer}
+                maxLength={500}
+                onChange={(e) => setCommunityTypedAnswer(e.target.value)}
+              />
+              {communityTypedAnswer.length >= 450 && <p className="ui-field-count">{communityTypedAnswer.length}/500</p>}
+            </div>
+          ) : recordedAudio && !isRecording ? renderRecordingPreview() : (
+            <div className="ui-recorder">
+              <MicButton recording={isRecording} seconds={isDailyQuestion ? 60 : 20} onClick={tap(() => (isRecording ? stopRecording() : startRecording()))} />
+              <p role="status">{recordingLabel || `Tap to record, up to ${isDailyQuestion ? '1 minute' : '20 seconds'}`}</p>
+            </div>
+          )}
+          {speechError && <p className="ui-error" role="alert">{speechError}</p>}
+        </>
+      );
+      footer = (
+        <Button
+          block
+          icon="solar:plain-bold"
+          loading={submittingPost}
+          disabled={isTyping ? !communityTypedAnswer.trim() : !recordedAudio || isRecording}
+          onClick={tap(() => {
+            if (isTyping) return submitCommunityPost(communityTypedAnswer.trim());
+            submitCommunityPost(null, recordedAudio);
+          })}
+        >
+          Post to community
+        </Button>
+      );
+    }
+
+    return (
+      <div className="ui-overlay">
+        <Screen
+          back={goingBack}
+          contentKey={`${activeExerciseType}-${activeExerciseIndex}`}
+          header={<ScreenHeader title={exercise.title} subtitle={exercise.hint} onBack={goBack} />}
+          footer={footer}
+        >
+          {content}
+        </Screen>
+      </div>
+    );
+  }
+
+  function renderCommunity() {
+    return (
+      <>
+        <TabHeader title="Community">
+          <IconButton icon="solar:cup-star-bold" label="Top contributors" tone="primary" onClick={tap(() => setShowLeaderboard(true))} />
+          <IconButton icon="solar:chat-round-dots-bold" label="My posts" onClick={openMyPosts} />
+        </TabHeader>
+        <main className="ui-tab-main is-community">
+          <section className="ui-section">
+            <SectionTitle title="Today's challenges" />
+            {renderExerciseTile('daily_question', true)}
+            <div className="ui-grid-2">
+              {renderExerciseTile('read_aloud')}
+              {renderExerciseTile('translate')}
+            </div>
+          </section>
+
+          <section className="ui-section">
+            <SectionTitle title="Recent posts">
+              <IconButton icon="solar:refresh-bold" label="Refresh posts" tone="quiet" spin={refreshingFeed} disabled={refreshingFeed} onClick={tap(refreshCommunityFeed)} />
+            </SectionTitle>
+            <div className="ui-chips is-scroll" role="group" aria-label="Filter posts">
+              {[['all', 'All'], ['read_aloud', 'Read aloud'], ['translate', 'Translate'], ['daily_question', 'Questions']].map(([key, label]) => (
+                <button key={key} type="button" className="ui-chip" aria-pressed={communityFilter === key} onClick={tap(() => { setCommunityFilter(key); loadCommunityPosts(key); })}>{label}</button>
+              ))}
+            </div>
+
+            {loadingCommunityPosts ? <Loading compact /> : communityPostsFailed && communityPosts.length === 0 ? (
+              <StatusMessage icon="solar:danger-triangle-bold" title="Posts didn't load" message="Check your connection and try again.">
+                <Button className="mt-4" onClick={tap(() => loadCommunityPosts(communityFilter))}>Try again</Button>
+              </StatusMessage>
+            ) : communityPosts.length === 0 ? (
+              <StatusMessage icon="solar:chat-round-dots-bold" title="No posts yet" message="Complete a challenge above to share the first answer." />
+            ) : communityPosts.map((post) => (
+              <article
+                key={post.id}
+                className="ui-card is-link"
+                role="button"
+                tabIndex={0}
+                aria-label={`Open post by ${post.profiles?.display_name || 'Learner'}`}
+                onKeyDown={(event) => { if (event.target === event.currentTarget) activateWithKeyboard(event); }}
+                onClick={tap(() => openPostDetail(post))}
+              >
+                <div className="post-head">
+                  <span className="ui-avatar" aria-hidden="true">{post.profiles?.avatar_url || '😊'}</span>
+                  <div className="ui-grow"><strong>{post.profiles?.display_name || 'Learner'}</strong><small>{getTimeAgo(post.created_at)}</small></div>
+                  {canManageCommunity && (
+                    <IconButton icon="solar:trash-bin-trash-bold" label="Delete post" tone="danger" disabled={moderatingTargetKey === `post_${post.id}`} onClick={deletePost(post.id)} />
+                  )}
+                </div>
+                {postSummary(post, { clamp: true })}
+                {post.audio_url && <div className="mt-3">{renderPostAudio(post.id, post.audio_url)}</div>}
+                <div className="post-actions" onClick={(event) => event.stopPropagation()}>
+                  <Button variant="secondary" size="sm" icon="solar:like-bold" aria-pressed={userReactions[`post_${post.id}`] === 'perfect'} onClick={tap(() => togglePerfectReaction(post.id))}>
+                    Perfect{post.perfect_count > 0 ? ` ${post.perfect_count}` : ''}
+                  </Button>
+                  <Button variant="secondary" size="sm" icon="solar:pen-bold" onClick={tap(() => openPostDetail(post))}>
+                    {post.corrections_count > 0 ? `Corrections ${post.corrections_count}` : 'Correct'}
+                  </Button>
+                  {post.user_id === user.id && !post.has_ai_feedback && (
+                    <Button variant="tint" size="sm" icon="solar:magic-stick-3-bold" loading={aiFeedbackLoading.has(post.id)} onClick={tap(() => requestAiFeedback(post.id))}>Ask AI tutor</Button>
+                  )}
+                </div>
+              </article>
+            ))}
+            {communityHasMore && !loadingCommunityPosts && communityPosts.length > 0 && (
+              <Button variant="secondary" block loading={loadingMoreCommunityPosts} onClick={tap(loadMoreCommunityPosts)}>Show more</Button>
+            )}
+          </section>
+        </main>
+      </>
+    );
+  }
+
+  // ---------- PROFILE TAB ----------
+
+  function renderProfile() {
+    const name = userProfile?.display_name || user.email?.split("@")[0] || "Student";
+    const roles = userRoles.filter((role) => role !== 'student');
+    return (
+      <>
+        <TabHeader title="Profile" />
+        <main className="ui-tab-main is-profile">
+          <section className="ui-section">
+            <div className="ui-card is-row">
+              <span className="ui-avatar is-large" aria-hidden="true">{userProfile?.avatar_url || '😊'}</span>
+              <div className="ui-grow">
+                <h3 className="!text-lg break-words">{name}</h3>
+                <p className="break-all">{user.email}</p>
+                {roles.length > 0 && <div className="ui-chips mt-2">{roles.map((role) => <Badge key={role}>{role[0].toUpperCase() + role.slice(1)}</Badge>)}</div>}
+              </div>
+              <IconButton icon="solar:pen-bold" label="Edit profile" onClick={tap(() => {
+                setProfileSetupName(name);
+                setProfileSetupAvatar(userProfile?.avatar_url || '😊');
+                setShowProfileSetup(true);
+              })} />
+            </div>
+            <div className="ui-grid-2">
+              <StatTile icon="solar:fire-bold" value={currentStreak} label="Day streak" onClick={openStreaks} />
+              <StatTile icon="solar:book-bookmark-bold" tone="accent" value={`${completedLessonCount}/${allLessons.length}`} label="Lessons done" onClick={tap(() => navigateToTab('courses'))} />
+            </div>
+          </section>
+
+          <section className="ui-section">
+            <SectionTitle title="Your activity" />
+            <div className="ui-list">
+              {canViewTeacherDashboard && <ListRow icon="solar:shield-user-bold" label="Teacher dashboard" onClick={tap(() => { setShowTeacherDashboard(true); loadTeacherDashboard(); })} />}
+              <ListRow icon="solar:chat-round-dots-bold" label="My community posts" onClick={openMyPosts} />
+              <ListRow icon="solar:fire-bold" label="Streak calendar" onClick={openStreaks} />
+            </div>
+          </section>
+
+          <section className="ui-section">
+            <SectionTitle title="App" />
+            <div className="ui-list">
+              <ListRow icon="solar:share-bold" label="Share the app" onClick={shareIhyaArabicApp} />
+              <ListRow icon="solar:bug-bold" label="Report a problem" onClick={tap(() => { setReportProblemText(""); setShowReportProblem(true); })} />
+              <ListRow icon="solar:shield-check-bold" label="Privacy policy" onClick={tap(() => window.open(PRIVACY_POLICY_URL, '_system'))} />
+              <ListRow icon="solar:logout-3-bold" tone="danger" label="Sign out" onClick={tap(() => setShowSignOutConfirm(true))} />
+            </div>
+          </section>
+        </main>
+      </>
+    );
+  }
+
+  // ---------- PAGES OPENED FROM THE TABS ----------
+
+  function renderStreaks() {
+    const todayStr = getUkDateString();
+    const [year, month, day] = todayStr.split('-').map(Number);
+    const today = Date.UTC(year, month - 1, day);
+    // Five full weeks, Monday first, ending with the current week.
+    const mondayOffset = (new Date(today).getUTCDay() + 6) % 7;
+    const firstDay = today - (mondayOffset + 28) * 86400000;
+    const days = Array.from({ length: 28 + mondayOffset + 1 }, (_, index) => new Date(firstDay + index * 86400000));
+    return (
+      <Screen header={<ScreenHeader title="Your streak" onBack={goBack} />}>
+        <div className="ui-status">
+          <IconTile icon="solar:fire-bold" size="xl" />
+          <h2>{currentStreak === 1 ? '1 day' : `${currentStreak} days`}</h2>
+          <p>{currentStreak > 0 ? 'Keep it going with a little practice every day.' : 'Do a lesson today to start your streak.'}</p>
+        </div>
+        <div className="ui-grid-2">
+          <StatTile icon="solar:cup-star-bold" value={longestStreak} label="Longest streak" />
+          <StatTile icon="solar:calendar-bold" tone="success" value={totalDays} label="Total active days" />
+        </div>
+        <section className="ui-card">
+          <SectionTitle title="Last 5 weeks" />
+          <div className="streak-days mt-4">
+            {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((label, index) => <small key={index} aria-hidden="true">{label}</small>)}
+            {days.map((date) => {
+              const key = date.toISOString().slice(0, 10);
+              const isActive = activeDaysSet.has(key);
+              return (
+                <div key={key} className={`streak-day ${isActive ? 'is-active' : ''} ${key === todayStr ? 'is-today' : ''}`} role="img" aria-label={`${date.toLocaleDateString(undefined, { day: 'numeric', month: 'long', timeZone: 'UTC' })}${isActive ? ', active' : ''}`}>
+                  {isActive ? <Icon icon="solar:fire-bold" /> : date.getUTCDate()}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </Screen>
+    );
+  }
+
+  function renderLeaderboard() {
+    return (
+      <Screen header={<ScreenHeader title="Top contributors" subtitle="Last 7 days" onBack={goBack} />}>
+        {leaderboard.length === 0 ? (
+          <StatusMessage icon="solar:cup-star-bold" title="No posts this week" message="Post an answer to take first place." />
+        ) : (
+          <div className="ui-list">
+            {leaderboard.map((entry, index) => (
+              <div key={entry.user_id} className="leader-row">
+                <IconTile size="sm" tone={index === 0 ? 'primary' : 'muted'}>{index + 1}</IconTile>
+                <span className="ui-avatar" aria-hidden="true">{entry.avatar_url || '😊'}</span>
+                <strong className="ui-grow">{entry.display_name}</strong>
+                <b>{entry.count} {entry.count === 1 ? 'post' : 'posts'}</b>
+              </div>
+            ))}
+          </div>
+        )}
+      </Screen>
+    );
+  }
+
+  function renderTeacherDashboard() {
+    const overview = teacherDashboardData?.overview;
+    const students = teacherDashboardData?.students || [];
+    const boards = [
+      { key: 'current_streak', title: 'Longest current streak', icon: 'solar:fire-bold' },
+      { key: 'minutes_last_7_days', title: 'Most time, last 7 days', icon: 'solar:clock-circle-bold' },
+      { key: 'posts_last_7_days', title: 'Most posts, last 7 days', icon: 'solar:chat-round-dots-bold' },
+    ];
+    let content;
+    if (teacherDashboardError) {
+      content = (
+        <StatusMessage icon="solar:danger-triangle-bold" tone="danger" title="Dashboard unavailable" message={teacherDashboardError}>
+          <Button className="mt-4" loading={loadingTeacherDashboard} onClick={tap(loadTeacherDashboard)}>Try again</Button>
+        </StatusMessage>
+      );
+    } else if (!teacherDashboardData) {
+      content = <Loading label="Loading your students…" />;
+    } else {
+      content = (
+        <>
+          <div className="ui-grid-2">
+            <StatTile icon="solar:users-group-rounded-bold" value={overview?.student_count ?? 0} label="Students" />
+            <StatTile icon="solar:check-circle-bold" tone="success" value={overview?.active_today ?? 0} label="Active today" />
+          </div>
+
+          <SectionTitle title="Class leaders" />
+          {boards.map((board) => {
+            const leaders = getTeacherLeaderboard(board.key, 3);
+            return (
+              <section key={board.key} className="ui-card is-flush">
+                <div className="leader-row"><IconTile icon={board.icon} /><strong className="ui-grow">{board.title}</strong></div>
+                {leaders.length === 0 && <p className="px-4 pb-4">No student data yet.</p>}
+                {leaders.map((student, index) => (
+                  <div key={student.user_id} className="leader-row border-t border-border">
+                    <IconTile size="sm" tone={index === 0 ? 'primary' : 'muted'}>{index + 1}</IconTile>
+                    <strong className="ui-grow">{student.display_name || 'Learner'}</strong>
+                    <b>{formatLeaderboardValue(board.key, student?.stats?.[board.key])}</b>
+                  </div>
+                ))}
+              </section>
+            );
+          })}
+
+          <SectionTitle title="Students">
+            <span>{students.length > 0 ? `${Math.min(teacherStudentsVisible, students.length)} of ${students.length}` : ''}</span>
+          </SectionTitle>
+          {students.length === 0 ? (
+            <StatusMessage icon="solar:users-group-rounded-bold" title="No students yet" message="Students appear here once they join." />
+          ) : (
+            <div className="ui-list">
+              {students.slice(0, teacherStudentsVisible).map((student) => {
+                const isOpen = expandedStudentId === student.user_id;
+                const stats = student.stats || {};
+                const loadingPosts = loadingTeacherStudentPosts && teacherSelectedStudent?.user_id === student.user_id;
+                const details = [
+                  ['Time', `${formatMinutesSpent(stats.minutes_today ?? 0)} today`, `${formatMinutesSpent(stats.minutes_last_7_days ?? 0)} in 7 days, ${formatMinutesSpent(stats.total_minutes ?? 0)} total`],
+                  ['Streak', `${stats.current_streak ?? 0} days`, `Best ${stats.longest_streak ?? 0}, ${stats.active_days_last_30 ?? 0} active days in 30`],
+                  ['Book lessons', `${stats.book_lessons_completed ?? 0}/${overview?.total_book_lessons ?? 0}`, `${stats.book_progress_percent ?? 0}% complete`],
+                  ['Posts', `${stats.posts_last_7_days ?? 0} in 7 days`, `${stats.total_posts ?? 0} total`],
+                  ['Conversation', stats.scenario_completed_today ? 'Completed' : 'Not done', 'Today'],
+                  ['Picture', stats.picture_completed_today ? 'Completed' : 'Not done', 'Today'],
+                ];
+                return (
+                  <div key={student.user_id}>
+                    <button type="button" className="ui-list-row" aria-expanded={isOpen} onClick={tap(() => setExpandedStudentId(isOpen ? null : student.user_id))}>
+                      <span className="ui-avatar" aria-hidden="true">{student.avatar_url || '😊'}</span>
+                      <span className="truncate">{student.display_name || 'Learner'}</span>
+                      {stats.was_active_today && <Badge tone="success">Active today</Badge>}
+                      <Icon icon="solar:alt-arrow-down-linear" className={`ui-chevron transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                    </button>
+                    {isOpen && (
+                      <div className="flex flex-col gap-3 px-4 pb-4">
+                        <p className="text-sm text-muted-foreground break-all">
+                          {student.email && <>{student.email}<br /></>}
+                          Last active {student.last_active_at ? getTimeAgo(student.last_active_at) : 'never'} · Joined {formatDashboardDate(student.joined_at)}
+                        </p>
+                        <div className="ui-grid-2">
+                          {details.map(([label, value, note]) => (
+                            <div key={label} className="ui-callout"><strong>{label}</strong><p className="font-bold">{value}</p><p className="!text-xs !text-muted-foreground">{note}</p></div>
+                          ))}
+                        </div>
+                        <Button variant="secondary" size="sm" block loading={loadingPosts} disabled={!stats.total_posts} onClick={tap(() => loadTeacherStudentPosts(student))}>
+                          {stats.total_posts ? 'View posts' : 'No posts yet'}
+                        </Button>
+                      </div>
                     )}
                   </div>
                 );
               })}
             </div>
-          </section>
-        </main>
-      </div>
+          )}
+          {teacherStudentsVisible < students.length && (
+            <Button variant="secondary" block onClick={tap(() => setTeacherStudentsVisible((count) => count + 50))}>Show more ({students.length - teacherStudentsVisible} left)</Button>
+          )}
+        </>
+      );
+    }
+    return (
+      <Screen header={<ScreenHeader title="Teacher dashboard" subtitle={teacherDashboardData?.generated_at ? `Updated ${getTimeAgo(teacherDashboardData.generated_at)}` : 'Student activity'} onBack={goBack}
+        trailing={<IconButton icon="solar:refresh-bold" label="Refresh dashboard" spin={loadingTeacherDashboard} disabled={loadingTeacherDashboard} onClick={tap(loadTeacherDashboard)} />} />}
+      >
+        {content}
+      </Screen>
     );
   }
 
-  // ---------- MAIN TAB-BASED HOME SCREEN ----------
+  function renderTeacherStudentPosts() {
+    let content;
+    if (teacherStudentPostsError) {
+      content = <StatusMessage icon="solar:danger-triangle-bold" tone="danger" title="Couldn't load posts" message={teacherStudentPostsError} />;
+    } else if (loadingTeacherStudentPosts && teacherStudentPosts.length === 0) {
+      content = <Loading label="Loading posts…" />;
+    } else if (teacherStudentPosts.length === 0) {
+      content = <StatusMessage icon="solar:chat-round-dots-bold" title="No posts yet" message="This student has not posted to the community." />;
+    } else {
+      content = teacherStudentPosts.map((post) => (
+        <button key={post.id} type="button" className="ui-card" onClick={tap(() => openTeacherStudentPost(post))}>
+          {postSummary(post, { clamp: true })}
+          <p className="mt-3 !text-[13px]">{getTimeAgo(post.created_at)} · {post.perfect_count || 0} perfect · {post.corrections_count || 0} corrections{post.audio_url ? ' · Recording' : ''}</p>
+        </button>
+      ));
+    }
+    return (
+      <Screen header={<ScreenHeader title={teacherSelectedStudent?.display_name || 'Student posts'} subtitle="Community posts" onBack={goBack}
+        trailing={<IconButton icon="solar:refresh-bold" label="Refresh posts" spin={loadingTeacherStudentPosts} disabled={loadingTeacherStudentPosts || !teacherSelectedStudent?.user_id} onClick={tap(() => loadTeacherStudentPosts(teacherSelectedStudent))} />} />}
+      >
+        {content}
+      </Screen>
+    );
+  }
 
-  if (user && practiceMode === null && !activeLesson && !activeSpeakingLesson && !scenarioPhase) {
+  function renderMyPosts() {
+    return (
+      <Screen header={<ScreenHeader title="My posts" onBack={goBack} />}>
+        {loadingMyPosts ? <Loading label="Loading your posts…" /> : myPosts.length === 0 ? (
+          <StatusMessage icon="solar:chat-round-dots-bold" title="No posts yet" message="Answers you share in Community appear here.">
+            <Button className="mt-4" onClick={tap(() => { setShowMyPosts(false); if (activeTab !== 'community') navigateToTab('community'); })}>Go to Community</Button>
+          </StatusMessage>
+        ) : myPosts.map((post) => (
+          <article key={post.id} className="ui-card">
+            {postSummary(post)}
+            {post.audio_url && <div className="mt-3">{renderPostAudio(post.id, post.audio_url)}</div>}
+            <div className="flex items-center justify-between gap-3 mt-3">
+              <p className="!text-[13px]">{getTimeAgo(post.created_at)}{post.perfect_count > 0 ? ` · ${post.perfect_count} perfect` : ''}</p>
+              <IconButton
+                icon="solar:trash-bin-trash-bold"
+                label="Delete post"
+                tone="danger"
+                disabled={deletingPostId === post.id}
+                onClick={tap(() => showConfirm({ title: 'Delete post?', message: "This can't be undone.", onConfirm: () => deleteMyPost(post.id) }))}
+              />
+            </div>
+          </article>
+        ))}
+      </Screen>
+    );
+  }
 
-    // Helper: find next incomplete lesson
-    const nextLesson = (() => {
-      if (!allLessons || allLessons.length === 0) return null;
-      const sortedLessons = [...allLessons].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-      const coreLessons = sortedLessons.filter((lesson) => lesson.lesson_format !== 'prebook');
-      for (const lesson of coreLessons) {
-        if (!isLessonCompleted(lesson.id)) return lesson;
-      }
-      for (const lesson of sortedLessons) {
-        if (!isLessonCompleted(lesson.id)) return lesson;
-      }
-      return null;
-    })();
-
-    // Completed lesson count
-    const completedLessonCount = lessonProgress.length;
+  function renderDashboard() {
+    const tabs = { home: renderHome, courses: renderCourses, community: renderCommunity, profile: renderProfile };
+    const page = showStreaksPage ? renderStreaks
+      : showTeacherStudentPosts ? renderTeacherStudentPosts
+        : showTeacherDashboard ? renderTeacherDashboard
+          : showMyPosts ? renderMyPosts
+            : showLeaderboard ? renderLeaderboard : null;
+    const showPost = activeTab === 'community' && communityView === 'post_detail' && selectedPost;
+    const showExercise = activeTab === 'community' && !showPost && activeExerciseType;
 
     return (
-      <div className="app-dashboard min-h-screen bg-background text-foreground font-sans selection:bg-primary/30">
-
-        {/* ========== HOME TAB ========== */}
-        {activeTab === "home" && (
-          <div data-tab="home" key={`tab-${tabTransitionKey}`} className={`dashboard-pane ${tabDirection === 'back' ? 'tab-slide-left' : 'tab-slide-right'}`}>
-            <header className="px-6 pt-12 pb-4 flex items-center justify-between sticky top-0 z-20 bg-background backdrop-blur-xl">
-              <div className="flex flex-col items-start">
-                <p className="text-base font-medium text-muted-foreground font-arabic tracking-wide" dir="rtl">مرحباً</p>
-                <h1 className="font-heading text-xl font-bold">{userProfile?.display_name || user.email?.split("@")[0] || "Explorer"}</h1>
-              </div>
-              <div
-                className="flex items-center gap-2 bg-secondary/10 px-3 py-1.5 rounded-full border border-secondary/20 shadow-[0_0_12px_rgba(229,107,111,0.15)] cursor-pointer"
-                onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setShowStreaksPage(true); }}
-              >
-                <Icon icon="solar:fire-bold" className="text-secondary text-lg" />
-                <span className="text-secondary font-bold text-sm tracking-wide">{currentStreak}</span>
-              </div>
-            </header>
-
-            <main className="px-6 space-y-8 mt-4">
-              {/* Stats Grid */}
-              <section className="space-y-3">
-                <div className="grid grid-cols-2 gap-3">
-                  {/* Daily Goal Tile */}
-                  {(() => {
-                    const minutesSpent = Math.floor(dailySecondsSpent / 60);
-                    const progress = Math.min(minutesSpent / dailyGoalMinutes, 1);
-                    const circumference = 2 * Math.PI * 34;
-                    const dashOffset = circumference - (progress * circumference);
-                    const remaining = Math.max(0, dailyGoalMinutes - minutesSpent);
-                    return (
-                      <div
-                        className="bg-card p-4 rounded-3xl flex flex-col items-center justify-center gap-1 border border-border/50 shadow-sm cursor-pointer active:scale-[0.98] transition-all"
-                        onClick={() => { triggerHaptic(); setShowGoalPicker(!showGoalPicker); }}
-                      >
-                        <div className="relative">
-                          <svg width="56" height="56" viewBox="0 0 80 80" className="-rotate-90">
-                            <circle cx="40" cy="40" r="34" fill="none" stroke="var(--muted)" strokeWidth="5" />
-                            <circle
-                              cx="40" cy="40" r="34" fill="none"
-                              stroke={progress >= 1 ? "var(--green)" : "var(--primary)"}
-                              strokeWidth="5" strokeLinecap="round"
-                              strokeDasharray={circumference}
-                              strokeDashoffset={dashOffset}
-                              style={{ transition: 'stroke-dashoffset 0.5s ease' }}
-                            />
-                          </svg>
-                          <div className="absolute inset-0 flex flex-col items-center justify-center">
-                            {progress >= 1 ? (
-                              <Icon icon="solar:check-circle-bold" className="text-green text-lg" />
-                            ) : (
-                              <>
-                                <span className="text-sm font-bold">{minutesSpent}</span>
-                                <span className="text-[8px] text-muted-foreground font-medium">/ {dailyGoalMinutes}m</span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        <span className="text-xs text-muted-foreground font-medium">
-                          {progress >= 1 ? "Goal Complete!" : "Daily Goal"}
-                        </span>
-                      </div>
-                    );
-                  })()}
-                  {/* Lessons Completed Tile */}
-                  <div className="bg-card p-4 rounded-3xl flex flex-col items-center justify-center gap-1 border border-border/50 shadow-sm">
-                    <Icon icon="solar:book-bookmark-bold" className="text-accent text-2xl mb-1" />
-                    <span className="text-2xl font-heading font-bold">{completedLessonCount}/{allLessons.length}</span>
-                    <span className="text-xs text-muted-foreground font-medium text-center">Lessons Completed</span>
-                  </div>
-                </div>
-                {/* Goal Picker - slides open below tiles */}
-                {showGoalPicker && (
-                  <div className="bg-card rounded-3xl p-4 border border-border/50 space-y-3 goal-picker-open">
-                    <div className="flex items-center justify-between">
-                      <p className="text-sm font-bold">Choose your daily goal:</p>
-                      <button
-                        className="text-primary text-xs font-bold uppercase tracking-widest"
-                        onClick={() => { triggerHaptic(); setShowGoalPicker(false); }}
-                      >
-                        Done
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-5 gap-2">
-                      {[5, 10, 15, 20, 30].map(mins => (
-                        <button
-                          key={mins}
-                          className={`py-3 rounded-2xl font-bold text-sm transition-all active:scale-95 ${dailyGoalMinutes === mins
-                            ? 'bg-primary text-white border-2 border-primary shadow-[0_2px_12px_rgba(224,159,62,0.3)]'
-                            : 'bg-muted/30 text-muted-foreground border border-border/50'
-                            }`}
-                          onClick={() => {
-                            triggerHaptic();
-                            setDailyGoalMinutes(mins);
-                            const today = getUkDateString();
-                            supabase.from('user_daily_stats').update({ daily_goal_minutes: mins })
-                              .eq('user_id', user.id).eq('date', today)
-                              .then(({ error }) => { if (error) console.error('Error updating daily goal in DB', error) });
-                          }}
-                        >
-                          {mins}m
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </section>
-
-              {/* Up Next Card */}
-              {nextLesson && (
-                <section className="space-y-4">
-                  <div className="flex items-center gap-3">
-                    <div className="w-1 h-6 rounded-full" style={{ background: 'linear-gradient(to bottom, #E09F3E, #E56B6F)' }} />
-                    <h2 className="text-xl font-heading font-bold">Up Next</h2>
-                  </div>
-                  <div className="upnext-card group relative overflow-hidden rounded-[2rem] border border-border/30 shadow-xl" style={{ background: 'linear-gradient(145deg, rgba(20,36,56,0.9), rgba(13,27,42,0.95))' }}>
-                    {nextLesson.cover_image_url && (
-                      <div className="absolute inset-0 z-0">
-                        <img src={nextLesson.cover_image_url} alt="Lesson Cover" className="w-full h-full object-cover opacity-25" style={{ filter: 'blur(1px)' }} />
-                        <div className="absolute inset-0" style={{ background: 'linear-gradient(160deg, rgba(13,27,42,0.4) 0%, rgba(13,27,42,0.85) 50%, rgba(13,27,42,0.98) 100%)' }} />
-                      </div>
-                    )}
-                    {/* Decorative corner accent */}
-                    <div className="absolute top-0 right-0 w-32 h-32 opacity-[0.07]" style={{ background: 'radial-gradient(circle at top right, #E09F3E, transparent 70%)' }} />
-                    <div className="relative z-10 p-6 flex flex-col h-full items-center justify-center text-center gap-6">
-                      <h3 className="text-2xl font-heading font-bold tracking-tight max-w-[26rem]">{nextLesson.title}</h3>
-                      <button
-                        className="w-full max-w-[22rem] font-bold py-4 rounded-2xl flex items-center justify-center active:scale-[0.97] transition-all text-sm tracking-wide relative overflow-hidden"
-                        style={{ background: 'linear-gradient(135deg, #E09F3E, #D4922F)', color: '#0D1B2A', boxShadow: '0 8px 32px rgba(224,159,62,0.2), inset 0 1px 0 rgba(255,255,255,0.12)' }}
-                        onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setPracticeMode("book"); openLesson(nextLesson); }}
-                      >
-                        Continue Learning
-                      </button>
-                    </div>
-                  </div>
-                </section>
-              )}
-
-              {/* Daily Scenario */}
-              {scenarioData && (
-                <section>
-                  <div className="flex items-center justify-between mb-4">
-                    <div className="flex items-center gap-3">
-                      <div className="w-1 h-6 rounded-full" style={{ background: 'linear-gradient(to bottom, #8b5cf6, #E56B6F)' }} />
-                      <h2 className="text-xl font-heading font-bold">Daily Scenario</h2>
-                    </div>
-                    {scenarioCompleted && (
-                      <span className="text-[10px] font-bold text-green-400 bg-green-500/10 px-3 py-1.5 rounded-full border border-green-500/20 tracking-wider uppercase">Done</span>
-                    )}
-                  </div>
-                  <div
-                    role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
-                    className={`scenario-surface relative overflow-hidden rounded-2xl cursor-pointer active:scale-[0.97] transition-all duration-300 ${scenarioCompleted ? 'opacity-40 grayscale' : ''}`}
-                    onClick={() => {
-                      triggerHaptic();
-                      if (scenarioCompleted) {
-                        showInfoToast('Already completed today', 'solar:check-circle-bold');
-                        return;
-                      }
-                      setScenarioPhase(true);
-                    }}
-                  >
-                    {/* Background pattern */}
-                    <div className="scenario-tile-bg" />
-                    <div className="relative z-10 p-5">
-                      <div className="flex items-center gap-4">
-                        <div className="w-12 h-12 rounded-xl flex items-center justify-center text-2xl flex-shrink-0 scenario-tile-emoji">
-                          {scenarioData.emoji}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-[10px] font-bold uppercase tracking-[0.15em] text-muted-foreground/50 mb-1">Practice conversation</p>
-                          <div className="flex items-baseline gap-2.5">
-                            <h3 className="font-heading font-bold text-[15px] tracking-tight text-foreground/90">{scenarioData.title}</h3>
-                            <span className="text-muted-foreground/40 text-xs">·</span>
-                            <p dir="rtl" className="font-arabic text-sm text-muted-foreground/50 truncate">{scenarioData.titleAr}</p>
-                          </div>
-                        </div>
-                        {scenarioCompleted && (
-                          <div className="flex-shrink-0 w-8 h-8 rounded-lg bg-green-500/10 flex items-center justify-center">
-                            <Icon icon="solar:check-circle-bold" className="text-green-400 text-base" />
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </section>
-              )}
-
-              {/* Word of the Day & Picture of the Day — side by side */}
-              <section className="grid grid-cols-2 gap-3">
-                {/* Word of the Day */}
-                <div
-                  role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
-                  className="relative rounded-2xl overflow-hidden cursor-pointer active:scale-[0.98] transition-all aspect-square"
-                  style={{ background: 'linear-gradient(135deg, #7c2d12, #431407)' }}
-                  onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setPracticeMode("wotd"); loadWordOfTheDay(); }}
-                >
-                  <img src="/images/wotd.webp" alt="" fetchPriority="high" decoding="async" className="absolute inset-0 w-full h-full object-cover" />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent" />
-                  <div className="relative z-10 h-full flex flex-col justify-end p-4">
-                    <Icon icon="solar:sun-bold" className="text-amber-400 text-2xl mb-2" />
-                    <h3 className="text-sm font-extrabold text-white uppercase tracking-wide leading-tight">Word of the Day</h3>
-                    <p className="text-xs text-white/60 mt-1 font-arabic" dir="rtl">كلمة اليوم</p>
-                  </div>
-                </div>
-
-                {/* Picture of the Day */}
-                <div
-                  role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
-                  className={`relative rounded-2xl overflow-hidden cursor-pointer active:scale-[0.98] transition-all aspect-square ${pictureCompleted ? 'opacity-50 grayscale' : ''}`}
-                  onClick={() => {
-                    triggerHaptic();
-                    if (pictureCompleted) { showInfoToast('Already completed today', 'solar:check-circle-bold'); return; }
-                    setTransitionDirection("forward");
-                    setPracticeMode("picture-describe");
-                    loadPictureOfTheDay();
-                  }}
-                >
-                  {picturePreviewUrl ? (
-                    <img src={picturePreviewUrl} alt="" className="absolute inset-0 w-full h-full object-cover" style={{ filter: 'blur(12px) brightness(0.4)', transform: 'scale(1.15)' }} />
-                  ) : (
-                    <div className="absolute inset-0 bg-gradient-to-br from-amber-900/60 to-red-900/60" />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
-                  <div className="relative z-10 h-full flex flex-col justify-end p-4">
-                    <Icon icon="solar:gallery-bold" className="text-amber-400 text-2xl mb-2" />
-                    <h3 className="text-sm font-extrabold text-white uppercase tracking-wide leading-tight">Pic of the Day</h3>
-                    <p className="text-xs text-white/60 mt-1">Describe what you see</p>
-                  </div>
-                </div>
-              </section>
-
-            </main>
-          </div>
-        )}
-
-        {/* ========== COURSES TAB ========== */}
-        {activeTab === "courses" && (
-          <div data-tab="courses" key={`tab-${tabTransitionKey}`} className={`dashboard-pane ${tabDirection === 'back' ? 'tab-slide-left' : 'tab-slide-right'}`}>
-            <header className="px-6 pt-12 pb-6 flex items-center justify-between sticky top-0 z-20 bg-background backdrop-blur-xl">
-              <div className="flex items-center gap-3">
-                <div className="bg-primary/20 p-2 rounded-xl border border-primary/30">
-                  <Icon icon="solar:book-bookmark-bold" className="text-primary text-2xl" />
-                </div>
-                <h1 className="font-heading text-xl font-bold">Your Courses</h1>
-              </div>
-              {/* Current stage badge */}
-              {(() => {
-                const coreStages = getCoreStages();
-                const activeStage = coreStages.find(s => {
-                  const p = getStageProgress(s.id);
-                  return p.completed < p.total;
-                });
-                if (!activeStage) return null;
-                const idx = coreStages.indexOf(activeStage) + 1;
-                return (
-                  <div className="flex items-center gap-2 bg-muted/50 px-3 py-1.5 rounded-full border border-border/50">
-                    <Icon icon="solar:star-bold" className="text-primary text-sm" />
-                    <span className="text-xs font-bold tracking-tight">Stage {idx}</span>
-                  </div>
-                );
-              })()}
-            </header>
-            <main className="px-6 space-y-8">
-              {loadingStages ? (
-                <div className="flex justify-center py-16">
-                  <Leapfrog size="40" speed="2.5" color="var(--primary)" />
-                </div>
-              ) : (
-                stages.map((stage, stageIndex) => {
-                  const progress = getStageProgress(stage.id);
-                  const isCompleted = progress.completed === progress.total && progress.total > 0;
-                  const isPrebook = isPrebookStage(stage.id);
-                  const isUnlocked = isStageUnlocked(stage.id);
-                  const isActive = isPrebook ? true : progress.completed < progress.total && isUnlocked;
-                  const isLocked = !isCompleted && !isActive;
-                  const isExpanded = expandedStageId === stage.id;
-                  const progressPercent = progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
-                  const stageTitle = stage.name || stage.title || 'Stage';
-
-                  // Get lessons for this stage
-                  const stageLessons = allLessons
-                    .filter(l => l.stage_id === stage.id)
-                    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-
-                  // Fallback cover images for stages without a database image
-                  const stageCoverFallbacks = ['/stage-cover-1.webp', '/stage-cover-2.webp', '/stage-cover-3.webp'];
-                  const stageCoverImage = stage.cover_image_url || stageCoverFallbacks[stageIndex] || stageCoverFallbacks[0];
-                  const prebookCoverImage = '/foundations-banner.webp';
-
-                  // ── PREBOOK STAGE (Essential Arabic) — distinct design ──
-                  if (isPrebook) {
-                    return (
-                      <section key={stage.id} className="space-y-4">
-                        <div
-                          className={`prebook-stage-card relative overflow-hidden rounded-[2rem] border shadow-md group active:scale-[0.98] transition-all cursor-pointer ${isActive
-                            ? 'border-2 border-[#2A9D8F]/50'
-                            : isLocked
-                              ? 'border-border/50 opacity-70 grayscale-[30%]'
-                              : isExpanded
-                                ? 'border-2 border-[#2A9D8F]/30'
-                                : 'border-border/50'
-                            }`}
-                          onClick={() => { triggerHaptic(); setExpandedStageId(isExpanded ? null : stage.id); }}
-                        >
-                          <div className="h-32 w-full overflow-hidden">
-                            <img src={prebookCoverImage} alt={stageTitle} loading="lazy" decoding="async" className="w-full h-full object-cover" />
-                            <div className="absolute inset-0 bg-gradient-to-t from-card via-card/40 to-transparent" />
-                          </div>
-                          <div className="p-6 bg-card relative">
-                            <div className="flex justify-between items-start gap-4 mb-2">
-                              <div className="min-w-0">
-                                <h3 className="font-heading text-xl font-bold">{stageTitle}</h3>
-                                <p className="text-sm text-muted-foreground mt-2 leading-relaxed">
-                                  Learn the basics with essential vocabulary and sentence building. Recommended for absolute beginners or as a refresher before diving into the core stages
-                                </p>
-                              </div>
-                              {isCompleted && (
-                                <div className="bg-green-500/20 text-green-500 p-2 rounded-full border border-green-500/20">
-                                  <Icon icon="solar:check-circle-bold" className="text-xl" />
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="mt-6 flex items-center gap-3">
-                              <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
-                                <div
-                                  className={`h-full rounded-full ${isCompleted ? 'bg-green-500' : isLocked ? 'bg-[#2A9D8F]/20' : 'bg-[#2A9D8F]'}`}
-                                  style={{ width: `${progressPercent}%`, boxShadow: isActive ? '0 0 8px rgba(42,157,143,0.5)' : 'none' }}
-                                />
-                              </div>
-                              <span className={`text-xs font-bold uppercase ${isCompleted ? 'text-green-500' : 'text-[#2A9D8F]'}`}>
-                                {isCompleted ? 'Completed' : `${progressPercent}%`}
-                              </span>
-                            </div>
-
-                            {/* Prebook lesson list */}
-                            {isExpanded && stageLessons.length > 0 && (
-                              <div className="mt-6 pt-4 border-t border-border/50">
-                                <div className="space-y-3">
-                                  {stageLessons.map((lesson, lessonIdx) => {
-                                    const completed = isLessonCompleted(lesson.id);
-                                    return (
-                                      <div
-                                        key={lesson.id}
-                                        className={`flex items-center justify-between p-4 rounded-2xl border transition-all cursor-pointer active:scale-[0.97] ${completed
-                                          ? 'bg-green-500/[0.04] border-green-500/20'
-                                          : 'bg-muted/30 border-border/30'
-                                          }`}
-                                        onClick={(e) => { e.stopPropagation(); triggerHaptic(); setPracticeMode("book"); openLesson(lesson); }}
-                                      >
-                                        <div className="flex items-center gap-4 min-w-0">
-                                          <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 ${completed
-                                            ? 'bg-green-500/10 border border-green-500/20 text-green-500'
-                                            : 'bg-muted border border-border text-muted-foreground'
-                                            }`}>
-                                            <Icon icon={completed ? "solar:check-circle-bold" : "solar:document-text-bold"} className="text-xl" />
-                                          </div>
-                                          <div className="min-w-0">
-                                            <h4 className="text-sm font-bold truncate">{lessonIdx + 1}. {lesson.title}</h4>
-                                          </div>
-                                        </div>
-                                        <Icon icon="solar:alt-arrow-right-linear" className={completed ? "text-green-500/70" : "text-muted-foreground"} />
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </section>
-                    );
-                  }
-
-                  // ── REGULAR BOOK STAGE ──
-                  return (
-                    <section key={stage.id} className="space-y-4">
-                      <div
-                        className={`relative overflow-hidden rounded-[2rem] border shadow-md group active:scale-[0.98] transition-all cursor-pointer ${isActive
-                          ? 'border-2 border-primary/50 shadow-[0_0_24px_rgba(224,159,62,0.15)]'
-                          : isLocked
-                            ? 'border-border/50 opacity-70 grayscale-[30%]'
-                            : isExpanded
-                              ? 'border-2 border-primary/30'
-                              : 'border-border/50'
-                          }`}
-                        onClick={() => { triggerHaptic(); setExpandedStageId(isExpanded ? null : stage.id); }}
-                      >
-                        <div className="h-32 w-full overflow-hidden">
-                          <img src={stageCoverImage} alt={stageTitle} className="w-full h-full object-cover" />
-                          <div className="absolute inset-0 bg-gradient-to-t from-card via-card/40 to-transparent" />
-                        </div>
-                        <div className="p-6 bg-card relative">
-                          <div className="flex justify-between items-start mb-2">
-                            <div>
-                              {isActive && (
-                                <div className="flex items-center gap-2 mb-1">
-                                  <span className="bg-primary/20 text-primary px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border border-primary/20">Active</span>
-                                </div>
-                              )}
-                              <h3 className="font-heading text-xl font-bold">{stageTitle}</h3>
-                              {stage.description && <p className="text-sm text-muted-foreground mt-1 leading-relaxed">{stage.description}</p>}
-                            </div>
-                            {isCompleted && (
-                              <div className="bg-green-500/20 text-green-500 p-2 rounded-full border border-green-500/20">
-                                <Icon icon="solar:check-circle-bold" className="text-xl" />
-                              </div>
-                            )}
-                            {isLocked && (
-                              <div className="bg-muted p-2 rounded-full border border-border">
-                                <Icon icon="solar:lock-password-bold" className="text-xl text-muted-foreground" />
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Progress bar */}
-                          <div className="mt-6 flex items-center gap-3">
-                            <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
-                              <div
-                                className={`h-full rounded-full ${isCompleted ? 'bg-green-500' : isLocked ? 'bg-primary/20' : 'bg-primary'}`}
-                                style={{ width: `${progressPercent}%`, boxShadow: isActive ? '0 0 8px rgba(224,159,62,0.5)' : 'none' }}
-                              />
-                            </div>
-                            <span className={`text-xs font-bold uppercase ${isCompleted ? 'text-green-500' : isLocked ? 'text-muted-foreground' : 'text-primary'}`}>
-                              {isCompleted ? 'Completed' : isLocked ? 'Locked' : `${progressPercent}%`}
-                            </span>
-                          </div>
-
-                          {/* Lesson list — shown for active stage or any expanded stage */}
-                          {isExpanded && stageLessons.length > 0 && (
-                            <div className="mt-6 space-y-4">
-                              <div className="space-y-3 pt-4 border-t border-border/50">
-                                {stageLessons.map((lesson, lessonIdx) => {
-                                  const completed = isLessonCompleted(lesson.id);
-                                  const isUnlockedLesson = isLessonUnlocked(stageLessons, lessonIdx, stage.id);
-                                  const isNext = isUnlockedLesson && !completed;
-                                  const locked = !isUnlockedLesson;
-                                  return (
-                                    <div
-                                      key={lesson.id}
-                                      className={`flex items-center justify-between p-4 bg-muted/30 rounded-2xl border transition-all ${isNext
-                                        ? 'border-border/30 ring-1 ring-primary/30 cursor-pointer active:scale-[0.97]'
-                                        : locked
-                                          ? 'border-border/30 opacity-60 cursor-default'
-                                          : 'border-border/30 cursor-pointer active:scale-[0.97]'
-                                        }`}
-                                      onClick={(e) => { e.stopPropagation(); if (locked) return; triggerHaptic(); setPracticeMode("book"); openLesson(lesson); }}
-                                    >
-                                      <div className="flex items-center gap-4">
-                                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${completed
-                                          ? 'bg-green-500/10 border border-green-500/20 text-green-500'
-                                          : isNext
-                                            ? 'bg-primary/10 border border-primary/20 text-primary'
-                                            : 'bg-muted border border-border text-muted-foreground'
-                                          }`}>
-                                          <Icon icon={completed ? "solar:check-circle-bold" : isNext ? "solar:play-circle-bold" : "solar:lock-password-bold"} className="text-xl" />
-                                        </div>
-                                        <div>
-                                          <h4 className={`text-sm font-bold ${locked ? 'text-muted-foreground' : ''}`}>{lesson.title}</h4>
-                                          <p className={`text-[10px] font-medium uppercase tracking-tight ${isNext ? 'text-primary font-bold' : 'text-muted-foreground'}`}>
-                                            {lesson.format}{isNext ? ' • Next' : ''}
-                                          </p>
-                                        </div>
-                                      </div>
-                                      <Icon icon="solar:alt-arrow-right-linear" className={completed ? "text-muted-foreground" : isNext ? "text-primary" : "text-muted-foreground/30"} />
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </section>
-                  );
-                })
-              )}
-            </main>
-          </div>
-        )}
-
-        {/* Floating info toast */}
-        {infoToast && (
-          <div className="info-toast-float fixed top-1/2 left-1/2 z-[9999] px-4 py-3 rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white text-sm font-bold shadow-2xl flex items-center gap-2 pointer-events-none">
-            <Icon icon={infoToast.icon} className="text-base" />
-            {infoToast.message}
-          </div>
-        )}
-
-        {/* ========== COMMUNITY TAB ========== */}
-        {activeTab === "community" && (
-          <div data-tab="community" key={`tab-${tabTransitionKey}`} className={`dashboard-pane ${tabDirection === 'back' ? 'tab-slide-left' : 'tab-slide-right'}`}>
-
-            {/* --- POST DETAIL VIEW --- */}
-            {communityView === 'post_detail' && selectedPost && (
-              <div className={`min-h-screen bg-background ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-                <header className="px-6 pt-12 pb-4 flex items-center gap-3 sticky top-0 z-20 bg-background backdrop-blur-xl">
-                  <button
-                    className="w-10 h-10 rounded-xl bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all"
-                    onClick={() => { triggerHaptic(); setTransitionDirection("back"); if (communityAudioRef.current) { communityAudioRef.current.pause(); communityAudioRef.current = null; } setPlayingPostId(null); setComAudioProgress(0); setCommunityView('feed'); setSelectedPost(null); setPostCorrections([]); setCorrectionText(''); setCorrectionInputMode('text'); setRecordedAudio(null); communityExerciseRef.current = false; correctionRecordingRef.current = false; }}
-                  >
-                    <MdArrowBackIosNew className="text-foreground text-lg" />
-                  </button>
-                  <h1 className="font-heading text-lg font-bold">Community</h1>
-                </header>
-
-                <div className="px-6 pb-32">
-                  {/* Original post */}
-                  <div className="bg-card border border-border/50 rounded-2xl p-5 mb-6">
-                    <div className="flex items-center gap-3 mb-3">
-                      <div className="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center text-lg">
-                        {selectedPost.profiles?.avatar_url || '😊'}
-                      </div>
-                      <div className="flex-1">
-                        <p className="text-sm font-bold">{selectedPost.profiles?.display_name || 'Learner'}</p>
-                        <p className="text-xs text-muted-foreground">{getTimeAgo(selectedPost.created_at)}</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {canManageCommunity && (
-                          <button
-                            className="w-8 h-8 rounded-lg flex items-center justify-center text-destructive bg-destructive/10 active:bg-destructive/20 disabled:opacity-50"
-                            disabled={moderatingTargetKey === `post_${selectedPost.id}`}
-                            onClick={() => {
-                              triggerHaptic();
-                              showConfirm({
-                                title: 'Delete Post',
-                                message: 'Delete this post for everyone? This cannot be undone.',
-                                onConfirm: () => moderateCommunityItem({ targetType: 'post', targetId: selectedPost.id, reason: 'Admin removed community post' }),
-                              });
-                            }}
-                          >
-                            {moderatingTargetKey === `post_${selectedPost.id}`
-                              ? <Leapfrog size="12" speed="2.5" color="var(--destructive)" />
-                              : <Icon icon="solar:trash-bin-trash-bold" className="text-base" />}
-                          </button>
-                        )}
-                        <button
-                          className="w-8 h-8 rounded-lg flex items-center justify-center text-muted-foreground active:bg-muted/30"
-                          onClick={() => { triggerHaptic(); setReportTarget({ type: 'post', id: selectedPost.id }); setShowReportModal(true); }}
-                        >
-                          <Icon icon="solar:flag-linear" className="text-lg" />
-                        </button>
-                      </div>
-                    </div>
-                    <div className={`inline-block px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider mb-3 ${
-                      selectedPost.activity_type === 'read_aloud' ? 'bg-chart-4/15 text-chart-4'
-                      : selectedPost.activity_type === 'translate' ? 'bg-chart-3/15 text-chart-3'
-                      : 'bg-blue-500/15 text-blue-400'
-                    }`}>
-                      {selectedPost.activity_type === 'read_aloud' ? 'Read Aloud' : selectedPost.activity_type === 'translate' ? 'Translate' : 'Daily Question'}
-                    </div>
-                    <p className="text-xs text-muted-foreground mb-2">{selectedPost.prompt_text}</p>
-                    <p className="text-lg font-arabic leading-relaxed" dir="rtl">{selectedPost.answer_text}</p>
-                    {selectedPost.audio_url && (
-                      <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-primary/10 mt-3">
-                        <button
-                          className="w-8 h-8 rounded-full bg-primary flex items-center justify-center flex-shrink-0 active:scale-95 transition-all"
-                          onClick={() => { triggerHaptic(); playCommunityAudio(selectedPost.id, selectedPost.audio_url); }}
-                        >
-                          <Icon icon={playingPostId === selectedPost.id ? "solar:pause-bold" : "solar:play-bold"} className="text-sm text-primary-foreground" />
-                        </button>
-                        <div className="flex-1 flex flex-col gap-1">
-                          <input
-                            type="range"
-                            min="0"
-                            max="100"
-                            step="0.1"
-                            value={playingPostId === selectedPost.id ? comAudioProgress : 0}
-                            onChange={(e) => { seekCommunityAudio(parseFloat(e.target.value), selectedPost.id); }}
-                            className="community-audio-slider w-full"
-                          />
-                          <div className="flex justify-between">
-                            <span className="text-[10px] text-primary/70">{playingPostId === selectedPost.id ? formatAudioTime(comAudioTime) : '0:00'}</span>
-                            <span className="text-[10px] text-primary/70">{playingPostId === selectedPost.id && comAudioDuration ? formatAudioTime(comAudioDuration) : '--:--'}</span>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Corrections */}
-                  <div className="flex items-center justify-between mb-4">
-                    <h3 className="font-heading text-sm font-bold text-muted-foreground uppercase tracking-wider">
-                      {postCorrections.length > 0 ? `Corrections (${postCorrections.length})` : 'No corrections yet'}
-                    </h3>
-                    {user && selectedPost.user_id === user.id && !postCorrections.some(c => c.is_ai) && (
-                      <button
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-br from-violet-500/15 to-indigo-500/15 border border-violet-500/30 text-violet-400 text-xs font-bold active:scale-95 transition-all disabled:opacity-60"
-                        disabled={aiFeedbackLoading.has(selectedPost.id)}
-                        onClick={() => { triggerHaptic(); requestAiFeedback(selectedPost.id); }}
-                      >
-                        {aiFeedbackLoading.has(selectedPost.id)
-                          ? <Leapfrog size="14" speed="2.5" color="#8b5cf6" />
-                          : <Icon icon="solar:magic-stick-3-bold" className="text-sm" />}
-                        Ask AI
-                      </button>
-                    )}
-                  </div>
-
-                  {loadingCorrections ? (
-                    <div className="flex justify-center py-8"><Leapfrog size="30" speed="2.5" color="var(--primary)" /></div>
-                  ) : (
-                    <div className="space-y-4">
-                      {postCorrections.map((corr, idx) => {
-                        const isBest = idx === 0 && postCorrections.length > 1 && (corr.upvotes || 0) > 0;
-                        return (
-                          <div key={corr.id} className={`bg-card border rounded-2xl p-4 ${isBest ? 'border-primary/40' : 'border-border/50'}`}>
-                            {isBest && (
-                              <div className="flex items-center gap-1.5 mb-2">
-                                <span className="text-xs">🏆</span>
-                                <span className="text-[10px] font-bold uppercase tracking-wider text-primary">Best Correction</span>
-                              </div>
-                            )}
-                            <div className="flex items-center gap-3 mb-3">
-                              <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm ${corr.is_ai ? 'bg-blue-500/20' : 'bg-primary/20'}`}>
-                                {corr.is_ai ? '🤖' : (corr.profiles?.avatar_url || '😊')}
-                              </div>
-                              <div className="flex-1">
-                                <div className="flex items-center gap-2">
-                                  <p className="text-sm font-bold">{corr.is_ai ? 'AI Tutor' : (corr.profiles?.display_name || 'Learner')}</p>
-                                  {corr.is_ai && (
-                                    <span className="px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400 text-[9px] font-bold uppercase tracking-wider">AI Generated</span>
-                                  )}
-                                </div>
-                                <p className="text-[10px] text-muted-foreground">{getTimeAgo(corr.created_at)}</p>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                {canManageCommunity && (
-                                  <button
-                                    className="w-7 h-7 rounded-lg flex items-center justify-center text-destructive bg-destructive/10 active:bg-destructive/20 disabled:opacity-50"
-                                    disabled={moderatingTargetKey === `correction_${corr.id}`}
-                                    onClick={() => {
-                                      triggerHaptic();
-                                      showConfirm({
-                                        title: 'Delete Correction',
-                                        message: 'Delete this correction for everyone? This cannot be undone.',
-                                        onConfirm: () => moderateCommunityItem({
-                                          targetType: 'correction',
-                                          targetId: corr.id,
-                                          postId: selectedPost.id,
-                                          isAi: corr.is_ai,
-                                          reason: 'Admin removed correction',
-                                        }),
-                                      });
-                                    }}
-                                  >
-                                    {moderatingTargetKey === `correction_${corr.id}`
-                                      ? <Leapfrog size="12" speed="2.5" color="var(--destructive)" />
-                                      : <Icon icon="solar:trash-bin-trash-bold" className="text-xs" />}
-                                  </button>
-                                )}
-                                {/* User can delete their own correction */}
-                                {!canManageCommunity && user && corr.user_id === user.id && !corr.is_ai && (
-                                  <button
-                                    className="w-7 h-7 rounded-lg flex items-center justify-center text-destructive bg-destructive/10 active:bg-destructive/20 disabled:opacity-50"
-                                    disabled={deletingCorrectionId === corr.id}
-                                    onClick={() => {
-                                      triggerHaptic();
-                                      showConfirm({
-                                        title: 'Delete Correction',
-                                        message: 'Remove your correction? This cannot be undone.',
-                                        onConfirm: () => deleteMyCorrection(corr.id, selectedPost.id),
-                                      });
-                                    }}
-                                  >
-                                    {deletingCorrectionId === corr.id
-                                      ? <Leapfrog size="12" speed="2.5" color="var(--destructive)" />
-                                      : <Icon icon="solar:trash-bin-trash-bold" className="text-xs" />}
-                                  </button>
-                                )}
-                                {!corr.is_ai && (
-                                  <button
-                                    className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground active:bg-muted/30"
-                                    onClick={() => { triggerHaptic(); setReportTarget({ type: 'correction', id: corr.id }); setShowReportModal(true); }}
-                                  >
-                                    <Icon icon="solar:flag-linear" className="text-sm" />
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                            <p className="text-sm leading-relaxed mb-3">{corr.correction_text}</p>
-                            {corr.audio_url && (
-                              <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-primary/10 mb-3" onClick={(e) => e.stopPropagation()}>
-                                <button
-                                  className="w-8 h-8 rounded-full bg-primary flex items-center justify-center flex-shrink-0 active:scale-95 transition-all"
-                                  onClick={() => { triggerHaptic(); playCommunityAudio(corr.id, corr.audio_url); }}
-                                >
-                                  <Icon icon={playingPostId === corr.id ? "solar:pause-bold" : "solar:play-bold"} className="text-sm text-primary-foreground" />
-                                </button>
-                                <span className="text-[10px] text-primary/70">{playingPostId === corr.id ? formatAudioTime(comAudioTime) : '0:00'}</span>
-                                <input type="range" min="0" max="100" step="0.1" value={playingPostId === corr.id ? comAudioProgress : 0} onChange={(e) => { seekCommunityAudio(parseFloat(e.target.value), corr.id); }} className="community-audio-slider flex-1" />
-                                <span className="text-[10px] text-primary/70">{playingPostId === corr.id && comAudioDuration ? formatAudioTime(comAudioDuration) : '--:--'}</span>
-                              </div>
-                            )}
-                            <div className="flex items-center gap-3">
-                              <button
-                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all active:scale-95 ${
-                                  userReactions[`corr_${corr.id}`] === 'upvote' ? 'bg-green-500/15 text-green-500' : 'bg-muted/30 text-muted-foreground'
-                                }`}
-                                onClick={() => { triggerHaptic(); toggleCorrectionVote(corr.id, 'upvote'); }}
-                              >
-                                <Icon icon="solar:like-bold" className="text-sm" />{corr.upvotes || 0}
-                              </button>
-                              <button
-                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all active:scale-95 ${
-                                  userReactions[`corr_${corr.id}`] === 'downvote' ? 'bg-destructive/15 text-destructive' : 'bg-muted/30 text-muted-foreground'
-                                }`}
-                                onClick={() => { triggerHaptic(); toggleCorrectionVote(corr.id, 'downvote'); }}
-                              >
-                                <Icon icon="solar:dislike-bold" className="text-sm" />{corr.downvotes || 0}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* Bottom correction input */}
-                <div className="fixed bottom-0 left-0 right-0 bg-card border-t border-border/50 px-6 z-[60]" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 0.75rem)', paddingTop: '0.75rem' }}>
-                  {/* Text / Voice toggle */}
-                  <div className="flex gap-2 mb-2 px-1">
-                    <button
-                      className={`flex-1 py-1.5 rounded-lg text-[10px] font-bold transition-all ${correctionInputMode === 'text' ? 'bg-primary/15 text-primary' : 'text-muted-foreground'}`}
-                      onClick={() => { triggerHaptic(); setCorrectionInputMode('text'); }}
-                    >
-                      <Icon icon="solar:pen-bold" className="inline mr-1 text-xs" />Type
-                    </button>
-                    <button
-                      className={`flex-1 py-1.5 rounded-lg text-[10px] font-bold transition-all ${correctionInputMode === 'record' ? 'bg-primary/15 text-primary' : 'text-muted-foreground'}`}
-                      onClick={() => { triggerHaptic(); setCorrectionInputMode('record'); }}
-                    >
-                      <Icon icon="solar:microphone-3-bold" className="inline mr-1 text-xs" />Speak
-                    </button>
-                  </div>
-
-                  {correctionInputMode === 'text' ? (
-                    <div className="flex items-center gap-3">
-                      <input
-                        type="text"
-                        dir="auto"
-                        className="flex-1 bg-muted/30 border border-border/50 rounded-xl px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-primary/50"
-                        placeholder="Add a correction..."
-                        value={correctionText}
-                        onChange={(e) => setCorrectionText(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === 'Enter' && correctionText.trim()) { triggerHaptic(); submitCorrection(selectedPost.id); } }}
-                      />
-                      <button
-                        className="w-11 h-11 rounded-xl bg-primary flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
-                        disabled={!correctionText.trim() || submittingCorrection}
-                        onClick={() => { triggerHaptic(); submitCorrection(selectedPost.id); }}
-                      >
-                        {submittingCorrection
-                          ? <Leapfrog size="18" speed="2.5" color="var(--primary-foreground)" />
-                          : <Icon icon="solar:plain-bold" className="text-lg text-primary-foreground" />
-                        }
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-3">
-                      {!recordedAudio ? (
-                        <>
-                          <div className="flex-1 text-center">
-                            <p className="text-xs text-muted-foreground mb-1">
-                              {isRecording ? `Recording... ${recordingCountdown != null ? `${Math.floor(recordingCountdown / 60)}:${String(recordingCountdown % 60).padStart(2, '0')}` : 'tap to stop'}` : 'Tap to record your feedback'}
-                            </p>
-                          </div>
-                          <button
-                            className={`w-11 h-11 rounded-xl flex items-center justify-center active:scale-95 transition-all ${isRecording ? 'bg-destructive animate-pulse' : 'bg-primary'}`}
-                            onClick={() => { triggerHaptic(); if (isRecording) { stopRecording(); } else { communityExerciseRef.current = true; correctionRecordingRef.current = true; startRecording(); } }}
-                          >
-                            <Icon icon={isRecording ? "solar:stop-bold" : "solar:microphone-3-bold"} className="text-lg text-white" />
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <div className="flex-1 flex items-center gap-2 bg-muted/30 border border-border/50 rounded-xl px-3 py-2">
-                            <button
-                              className="w-8 h-8 rounded-full bg-primary flex items-center justify-center flex-shrink-0 active:scale-95 transition-all"
-                              onClick={() => { triggerHaptic(); playPreviewAudio(); }}
-                            >
-                              <Icon icon={previewPlaying ? "solar:pause-bold" : "solar:play-bold"} className="text-xs text-primary-foreground" />
-                            </button>
-                            <div className="flex-1 flex flex-col gap-0.5">
-                              <input type="range" min="0" max="100" step="0.1" value={previewProgress} onChange={(e) => { seekPreviewAudio(parseFloat(e.target.value)); }} className="community-audio-slider w-full" />
-                            </div>
-                            <button
-                              className="w-7 h-7 rounded-full bg-muted/50 flex items-center justify-center flex-shrink-0 active:scale-95"
-                              onClick={() => { triggerHaptic(); cleanupPreviewAudio(); setRecordedAudio(null); correctionRecordingRef.current = false; communityExerciseRef.current = false; }}
-                            >
-                              <Icon icon="solar:trash-bin-trash-bold" className="text-xs text-destructive" />
-                            </button>
-                          </div>
-                          <button
-                            className="w-11 h-11 rounded-xl bg-primary flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
-                            disabled={submittingCorrection}
-                            onClick={() => { triggerHaptic(); submitCorrection(selectedPost.id, recordedAudio); }}
-                          >
-                            {submittingCorrection
-                              ? <Leapfrog size="18" speed="2.5" color="var(--primary-foreground)" />
-                              : <Icon icon="solar:plain-bold" className="text-lg text-primary-foreground" />
-                            }
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* --- MAIN FEED VIEW --- */}
-            {communityView === 'feed' && (
-              <>
-                <header className="px-6 pt-12 pb-6 flex items-center justify-between sticky top-0 z-20 bg-background backdrop-blur-xl">
-                  <div className="flex items-center gap-3">
-                    {activeExerciseType && (
-                      <button
-                        className="w-10 h-10 rounded-xl bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all"
-                        onClick={() => {
-                          triggerHaptic();
-                          if (isRecording) cancelRecording();
-                          cleanupPreviewAudio();
-                          if (activeExerciseType === 'daily_question' || activeExerciseIndex === null) {
-                            setActiveExerciseType(null);
-                            setActiveExerciseIndex(null);
-                            communityExerciseRef.current = false;
-                            setCommunityTypedAnswer('');
-                            setRecordedAudio(null);
-                          } else {
-                            setActiveExerciseIndex(null);
-                            setCommunityTypedAnswer('');
-                            setRecordedAudio(null);
-                          }
-                        }}
-                      >
-                        <MdArrowBackIosNew className="text-foreground text-lg" />
-                      </button>
-                    )}
-                    {!activeExerciseType && (
-                      <div className="bg-primary/20 p-2 rounded-xl border border-primary/30">
-                        <Icon icon="solar:users-group-rounded-bold" className="text-primary text-2xl" />
-                      </div>
-                    )}
-                    <h1 className="font-heading text-xl font-bold">Community</h1>
-                  </div>
-                  {!activeExerciseType && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        className="w-10 h-10 rounded-xl bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all"
-                        onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setShowLeaderboard(true); }}
-                        aria-label="Top contributors Last 3 days"
-                      >
-                        <Icon icon="solar:cup-star-bold" className="text-lg text-amber-400" />
-                      </button>
-                      <button
-                        className="w-10 h-10 rounded-xl bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all"
-                        onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setShowMyPosts(true); loadMyPosts(); }}
-                        aria-label="My posts"
-                      >
-                        <Icon icon="solar:chat-round-dots-bold" className="text-lg text-primary" />
-                      </button>
-                    </div>
-                  )}
-                </header>
-
-                <main className="px-6 space-y-6 pb-24">
-                  {/* Daily Challenges */}
-                  <section className="space-y-3">
-                    {/* Daily Question — Hero Banner */}
-                    {(() => { const dqDone = userCompletions.daily_question >= 1; return (
-                    <div className={activeExerciseType && activeExerciseType !== 'daily_question' ? 'tile-fly-off' : 'tile-selected'}>
-                      <div
-                        className={`exercise-glow-tile relative rounded-2xl overflow-hidden transition-all ${!activeExerciseType ? 'cursor-pointer active:scale-[0.98]' : ''} ${dqDone && !activeExerciseType ? 'opacity-50 grayscale' : ''}`}
-                        style={{ height: '95px' }}
-                        onClick={() => {
-                          if (activeExerciseType) return;
-                          triggerHaptic();
-                          if (dqDone) { showInfoToast('Already submitted today', 'solar:check-circle-bold'); return; }
-                          if (!dailyExercises) loadDailyExercises();
-                          setActiveExerciseType('daily_question');
-                          setActiveExerciseIndex(0);
-                          setCommunityTypedAnswer('');
-                          communityExerciseRef.current = true;
-                        }}
-                      >
-                        <img src="/images/daily-question.webp" alt="" fetchPriority="high" decoding="async" className="absolute inset-0 w-full h-full object-cover" />
-                        <div className="absolute inset-0 bg-gradient-to-r from-background via-background/85 to-background/20" />
-                        <div className="relative z-10 h-full flex flex-col justify-center p-4">
-                          <h3 className="text-lg font-extrabold text-foreground tracking-wide uppercase drop-shadow-lg">Daily Question</h3>
-                          <p className="text-xs text-muted-foreground mt-0.5">Answer today's question in Arabic</p>
-                        </div>
-                        <span className="absolute bottom-2 right-3 z-10 text-xs font-bold text-foreground/80">{userCompletions.daily_question}/1</span>
-                      </div>
-                    </div>
-                    ); })()}
-
-                    {/* Read Aloud & Translate */}
-                    {(() => { const raDone = userCompletions.read_aloud >= 3; const trDone = userCompletions.translate >= 3; return (
-                    <div className={`${!activeExerciseType ? 'grid grid-cols-2' : 'flex flex-col'} gap-3`}>
-                      <div className={activeExerciseType && activeExerciseType !== 'read_aloud' ? 'tile-fly-off' : 'tile-selected'}>
-                        <div
-                          className={`exercise-glow-tile relative rounded-2xl overflow-hidden bg-card border border-border/50 transition-all ${!activeExerciseType ? 'cursor-pointer active:scale-[0.97]' : ''} ${raDone && !activeExerciseType ? 'opacity-50 grayscale' : ''}`}
-                          style={{ height: '130px' }}
-                          onClick={() => {
-                            if (activeExerciseType) return;
-                            triggerHaptic();
-                            if (raDone) { showInfoToast('All 3 already submitted today', 'solar:check-circle-bold'); return; }
-                            if (!dailyExercises) loadDailyExercises();
-                            setActiveExerciseType('read_aloud');
-                            setActiveExerciseIndex(null);
-                            setCommunityTypedAnswer('');
-                            communityExerciseRef.current = true;
-                          }}
-                        >
-                          <div className="relative h-[55px] overflow-hidden">
-                            <img src="/images/read-aloud.webp" alt="" fetchPriority="high" decoding="async" className="absolute inset-0 w-full h-full object-cover" />
-                            <div className="absolute inset-0 bg-gradient-to-t from-card to-transparent" />
-                          </div>
-                          <div className="px-3 pt-2 pb-2.5">
-                            <h3 className="text-sm font-extrabold text-foreground uppercase tracking-wide leading-tight">Read Aloud</h3>
-                            <p className="text-[10px] text-muted-foreground">Read Arabic sentences</p>
-                          </div>
-                          <span className="absolute bottom-2 right-3 text-[10px] font-bold text-foreground/80">{userCompletions.read_aloud}/3</span>
-                        </div>
-                      </div>
-
-                      <div className={activeExerciseType && activeExerciseType !== 'translate' ? 'tile-fly-off' : 'tile-selected'}>
-                        <div
-                          className={`exercise-glow-tile relative rounded-2xl overflow-hidden bg-card border border-border/50 transition-all ${!activeExerciseType ? 'cursor-pointer active:scale-[0.97]' : ''} ${trDone && !activeExerciseType ? 'opacity-50 grayscale' : ''}`}
-                          style={{ height: '130px' }}
-                          onClick={() => {
-                            if (activeExerciseType) return;
-                            triggerHaptic();
-                            if (trDone) { showInfoToast('All 3 already submitted today', 'solar:check-circle-bold'); return; }
-                            if (!dailyExercises) loadDailyExercises();
-                            setActiveExerciseType('translate');
-                            setActiveExerciseIndex(null);
-                            setCommunityTypedAnswer('');
-                            communityExerciseRef.current = true;
-                          }}
-                        >
-                          <div className="relative h-[55px] overflow-hidden">
-                            <img src="/images/translate.webp" alt="" fetchPriority="high" decoding="async" className="absolute inset-0 w-full h-full object-cover" />
-                            <div className="absolute inset-0 bg-gradient-to-t from-card to-transparent" />
-                          </div>
-                          <div className="px-3 pt-2 pb-2.5">
-                            <h3 className="text-sm font-extrabold text-foreground uppercase tracking-wide leading-tight">Translate</h3>
-                            <p className="text-[10px] text-muted-foreground">English to Arabic</p>
-                          </div>
-                          <span className="absolute bottom-2 right-3 text-[10px] font-bold text-foreground/80">{userCompletions.translate}/3</span>
-                        </div>
-                      </div>
-                    </div>
-                    ); })()}
-
-                    {/* ===== INLINE EXERCISE CONTENT (appears below selected tile) ===== */}
-                    {activeExerciseType && (() => {
-                      const isReadAloud = activeExerciseType === 'read_aloud';
-                      const isTranslate = activeExerciseType === 'translate';
-                      const isDailyQ = activeExerciseType === 'daily_question';
-                      const items = isReadAloud ? (dailyExercises?.read_aloud || []) : isTranslate ? (dailyExercises?.translate || []) : [dailyExercises?.daily_question].filter(Boolean);
-                      const accentColor = isReadAloud ? 'chart-4' : isTranslate ? 'chart-3' : 'primary';
-                      const current = activeExerciseIndex !== null ? items[activeExerciseIndex] : null;
-                      return (
-                        <div className="exercise-input-appear space-y-3 pt-2">
-                          {loadingExercises ? (
-                            <div className="flex justify-center py-12"><Leapfrog size="30" speed="2.5" color="var(--primary)" /></div>
-                          ) : dailyExercisesError ? (
-                            <div className="bg-card border border-destructive/30 rounded-2xl p-5 text-center space-y-3">
-                              <Icon icon="solar:danger-triangle-bold" className="text-2xl text-destructive mx-auto" />
-                              <p className="text-sm text-muted-foreground">{dailyExercisesError}</p>
-                              <button
-                                className="px-4 py-2 rounded-xl bg-primary text-primary-foreground text-sm font-bold"
-                                onClick={() => { triggerHaptic(); loadDailyExercises(); }}
-                              >
-                                Try again
-                              </button>
-                            </div>
-                          ) : !dailyExercises ? (
-                            <div className="flex justify-center py-12"><Leapfrog size="30" speed="2.5" color="var(--primary)" /></div>
-                          ) : (
-                            <>
-                              {/* Sentence/question cards — fly off when one is selected */}
-                              {!isDailyQ && items.map((item, idx) => {
-                                const isSelected = activeExerciseIndex === idx;
-                                const isHidden = activeExerciseIndex !== null && !isSelected;
-                                const promptKey = isReadAloud ? item.arabic_text : item.english_text;
-                                const isCompleted = completedPrompts.has(promptKey);
-                                const displayArabic = stripLeadingSentenceNumber(item.arabic_text);
-                                const displayEnglish = stripLeadingSentenceNumber(item.english_text);
-                                return (
-                                  <div
-                                    key={item.id}
-                                    className={`bg-card border rounded-2xl p-5 transition-all duration-300 ${
-                                      isHidden ? 'exercise-fly-off' : ''
-                                    } ${isCompleted && !isSelected ? 'opacity-50' : ''} ${isSelected ? `border-${accentColor}/50 ring-1 ring-${accentColor}/30` : 'border-border/50 cursor-pointer active:scale-[0.98]'}`}
-                                    style={isHidden ? { pointerEvents: 'none' } : {}}
-                                    onClick={() => {
-                                      if (activeExerciseIndex !== null || isCompleted) return;
-                                      triggerHaptic();
-                                      setActiveExerciseIndex(idx);
-                                      setCommunityTypedAnswer('');
-                                      setRecordedAudio(null);
-                                    }}
-                                  >
-                                    <div className={isSelected ? 'text-center space-y-3' : 'flex items-center gap-4'}>
-                                      {!isSelected && (
-                                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 ${isCompleted ? 'bg-green-500/15' : `bg-${accentColor}/15`}`}>
-                                          {isCompleted ? (
-                                            <Icon icon="solar:check-circle-bold" className="text-lg text-green-500" />
-                                          ) : (
-                                            <span className={`text-sm font-bold text-${accentColor}`}>{idx + 1}</span>
-                                          )}
-                                        </div>
-                                      )}
-                                      <div className={`min-w-0 ${isSelected ? 'space-y-2' : 'flex-1'}`}>
-                                        {isReadAloud ? (
-                                          <>
-                                            <p
-                                              className={`font-arabic font-semibold ${isCompleted ? 'text-muted-foreground' : 'text-white'} ${isSelected ? 'text-3xl leading-loose' : 'text-2xl leading-loose'}`}
-                                              dir="rtl"
-                                            >
-                                              {isSelected ? displayArabic : item.arabic_text}
-                                            </p>
-                                            {item.english_text && (
-                                              <p className={`${isSelected ? 'text-sm text-muted-foreground max-w-md mx-auto leading-relaxed' : 'text-sm text-muted-foreground mt-1'}`}>
-                                                {isSelected ? displayEnglish : item.english_text}
-                                              </p>
-                                            )}
-                                          </>
-                                        ) : (
-                                          <p className={`leading-relaxed ${isCompleted ? 'text-muted-foreground' : 'text-foreground'} ${isSelected ? 'text-xl font-bold max-w-lg mx-auto' : 'text-sm'}`}>
-                                            {isSelected ? displayEnglish : item.english_text}
-                                          </p>
-                                        )}
-                                        {isCompleted && !isSelected && <p className="text-[10px] text-green-500 font-bold mt-1">Already submitted</p>}
-                                      </div>
-                                      {activeExerciseIndex === null && !isCompleted && (
-                                        <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground flex-shrink-0" />
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-
-                              {/* Input UI — appears when sentence selected or immediately for daily question */}
-                              {((isDailyQ && items.length > 0) || (activeExerciseIndex !== null && current)) && (() => {
-                                const activeItem = isDailyQ ? items[0] : current;
-                                return (
-                                  <div className="exercise-input-appear space-y-4 pt-2">
-                                    {/* Show daily question text inline */}
-                                    {isDailyQ && activeItem && (
-                                      <div className="bg-card border border-primary/30 rounded-2xl p-5">
-                                        {activeItem.question_ar && (
-                                          <p className="text-2xl font-arabic font-semibold text-foreground leading-loose text-center" dir="rtl">
-                                            {activeItem.question_ar}
-                                          </p>
-                                        )}
-                                        <p className="text-sm text-muted-foreground leading-relaxed text-center mt-2">
-                                          {activeItem.question_en}
-                                        </p>
-                                      </div>
-                                    )}
-
-                                    <p className="text-xs text-muted-foreground font-medium uppercase tracking-wider text-center">
-                                      {isReadAloud ? 'Read this aloud in Arabic' : isDailyQ ? 'Answer in Arabic' : 'Translate to Arabic'}
-                                    </p>
-
-                                    {!isReadAloud && (
-                                      <div className="flex bg-card border border-border/50 rounded-xl p-1">
-                                        <button
-                                          className={`flex-1 py-2.5 rounded-lg text-sm font-bold transition-all ${communityInputMode === 'type' ? 'bg-primary text-primary-foreground shadow-md' : 'text-muted-foreground'}`}
-                                          onClick={() => { triggerHaptic(); setCommunityInputMode('type'); }}
-                                        >
-                                          <Icon icon="solar:pen-bold" className="inline mr-1.5" />Type
-                                        </button>
-                                        <button
-                                          className={`flex-1 py-2.5 rounded-lg text-sm font-bold transition-all ${communityInputMode === 'record' ? 'bg-primary text-primary-foreground shadow-md' : 'text-muted-foreground'}`}
-                                          onClick={() => { triggerHaptic(); setCommunityInputMode('record'); }}
-                                        >
-                                          <Icon icon="solar:microphone-3-bold" className="inline mr-1.5" />Record
-                                        </button>
-                                      </div>
-                                    )}
-
-                                    {(!isReadAloud && communityInputMode === 'type') ? (
-                                      <div className="space-y-4">
-                                        <textarea
-                                          dir="rtl"
-                                          lang="ar"
-                                          className="w-full bg-card border border-border/50 rounded-2xl p-4 text-lg font-arabic text-foreground placeholder:text-muted-foreground/50 resize-none focus:outline-none focus:border-primary/50 transition-colors"
-                                          rows={4}
-                                          placeholder="اكتب إجابتك هنا..."
-                                          value={communityTypedAnswer}
-                                          maxLength={500}
-                                          onChange={(e) => setCommunityTypedAnswer(e.target.value)}
-                                        />
-                                        {communityTypedAnswer.length >= 450 && (
-                                          <p className={`text-xs text-right ${communityTypedAnswer.length >= 500 ? 'text-destructive' : 'text-muted-foreground'}`}>{communityTypedAnswer.length}/500</p>
-                                        )}
-                                        <button
-                                          className="w-full bg-primary text-primary-foreground font-bold py-4 rounded-2xl flex items-center justify-center gap-2 shadow-[0_4px_16px_rgba(224,159,62,0.3)] active:scale-[0.98] transition-all disabled:opacity-50"
-                                          disabled={!communityTypedAnswer.trim() || submittingPost}
-                                          onClick={() => { triggerHaptic(); submitCommunityPost(communityTypedAnswer.trim()); }}
-                                        >
-                                          {submittingPost ? <Leapfrog size="24" speed="2.5" color="var(--primary-foreground)" /> : (
-                                            <>
-                                              <Icon icon="solar:plain-bold" className="text-xl" />
-                                              Post to Community
-                                            </>
-                                          )}
-                                        </button>
-                                      </div>
-                                    ) : (
-                                      <div className="flex flex-col items-center gap-4">
-                                        {!recordedAudio && (
-                                          <>
-                                            <p className="text-sm text-muted-foreground">
-                                              {isRecording
-                                                ? recordingCountdown != null
-                                                  ? `Recording... ${Math.floor(recordingCountdown / 60)}:${String(recordingCountdown % 60).padStart(2, '0')}`
-                                                  : 'Recording... tap to stop'
-                                                : `Tap to record (max ${activeExerciseType === 'daily_question' ? '1 min' : '20s'})`}
-                                            </p>
-                                            <button
-                                              className={`w-20 h-20 rounded-full flex items-center justify-center transition-all active:scale-95 ${isRecording
-                                                ? 'bg-destructive shadow-[0_0_24px_rgba(230,57,70,0.4)] animate-pulse'
-                                                : 'bg-primary shadow-[0_4px_16px_rgba(224,159,62,0.3)]'
-                                              }`}
-                                              onClick={() => {
-                                                triggerHaptic();
-                                                if (isRecording) { stopRecording(); } else { startRecording(); }
-                                              }}
-                                            >
-                                              <Icon icon={isRecording ? "solar:stop-bold" : "solar:microphone-3-bold"} className="text-3xl text-white" />
-                                            </button>
-                                          </>
-                                        )}
-
-                                        {recordedAudio && !isRecording && (
-                                          <div className="w-full space-y-3">
-                                            <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-card border border-border/50">
-                                              <button
-                                                className="w-8 h-8 rounded-full bg-primary flex items-center justify-center flex-shrink-0 active:scale-95 transition-all"
-                                                onClick={() => { triggerHaptic(); playPreviewAudio(); }}
-                                              >
-                                                <Icon icon={previewPlaying ? "solar:pause-bold" : "solar:play-bold"} className="text-xs text-primary-foreground" />
-                                              </button>
-                                              <div className="flex-1 flex flex-col gap-0.5">
-                                                <input
-                                                  type="range" min="0" max="100" step="0.1"
-                                                  value={previewProgress}
-                                                  onChange={(e) => { seekPreviewAudio(parseFloat(e.target.value)); }}
-                                                  className="community-audio-slider w-full"
-                                                />
-                                                <div className="flex justify-between">
-                                                  <span className="text-[10px] text-primary/70">{formatAudioTime(previewTime)}</span>
-                                                  <span className="text-[10px] text-primary/70">{previewDuration ? formatAudioTime(previewDuration) : '--:--'}</span>
-                                                </div>
-                                              </div>
-                                              <button
-                                                className="w-8 h-8 rounded-full bg-muted/50 flex items-center justify-center flex-shrink-0 active:scale-95 transition-all"
-                                                onClick={() => { triggerHaptic(); cleanupPreviewAudio(); setRecordedAudio(null); }}
-                                              >
-                                                <Icon icon="solar:refresh-bold" className="text-xs text-muted-foreground" />
-                                              </button>
-                                            </div>
-                                            <button
-                                              className="w-full bg-primary text-primary-foreground font-bold py-3.5 rounded-xl flex items-center justify-center gap-2 shadow-[0_4px_16px_rgba(224,159,62,0.3)] active:scale-[0.98] transition-all disabled:opacity-50 text-sm"
-                                              disabled={submittingPost}
-                                              onClick={() => { triggerHaptic(); cleanupPreviewAudio(); submitCommunityPost(null, recordedAudio); }}
-                                            >
-                                              {submittingPost ? <Leapfrog size="20" speed="2.5" color="var(--primary-foreground)" /> : (
-                                                <>
-                                                  <Icon icon="solar:plain-bold" className="text-base" />
-                                                  Post to Community
-                                                </>
-                                              )}
-                                            </button>
-                                          </div>
-                                        )}
-
-                                        {speechError && <p className="text-xs text-destructive text-center">{speechError}</p>}
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })()}
-                            </>
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </section>
-
-                  {/* Recent Activity — flies off when exercise is active */}
-                  <section className={activeExerciseType ? 'section-fly-off' : ''}>
-                    <div className="flex items-center justify-between mb-3">
-                      <h2 className="font-heading text-sm font-bold text-muted-foreground uppercase tracking-wider">Recent Activity</h2>
-                      <button
-                        className="w-8 h-8 rounded-lg bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all"
-                        onClick={() => { triggerHaptic(); refreshCommunityFeed(); }}
-                        aria-label="Refresh feed"
-                      >
-                        <Icon icon="solar:refresh-bold" className={`text-sm text-muted-foreground ${refreshingFeed ? 'animate-spin' : ''}`} />
-                      </button>
-                    </div>
-
-                    {/* Filter chips */}
-                    <div className="flex gap-2 mb-4 overflow-x-auto scrollbar-hide">
-                      {[
-                        { key: 'all', label: 'All' },
-                        { key: 'read_aloud', label: 'Read Aloud' },
-                        { key: 'translate', label: 'Translate' },
-                        { key: 'daily_question', label: 'Daily Q' },
-                      ].map(f => (
-                        <button
-                          key={f.key}
-                          className={`px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all active:scale-95 ${
-                            communityFilter === f.key
-                              ? 'bg-primary text-primary-foreground shadow-md'
-                              : 'bg-card border border-border/50 text-muted-foreground'
-                          }`}
-                          onClick={() => { triggerHaptic(); setCommunityFilter(f.key); loadCommunityPosts(f.key); }}
-                        >
-                          {f.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Posts feed */}
-                    {loadingCommunityPosts ? (
-                      <div className="flex justify-center py-12"><Leapfrog size="30" speed="2.5" color="var(--primary)" /></div>
-                    ) : communityPosts.length === 0 ? (
-                      <div className="text-center py-12">
-                        <div className="text-4xl mb-3">📝</div>
-                        <p className="text-sm text-muted-foreground">No posts yet. Be the first!</p>
-                        <p className="text-xs text-muted-foreground/60 mt-1">Complete a challenge above to post your answer.</p>
-                      </div>
-                    ) : (
-                      <div className="space-y-4">
-                        {communityPosts.map(post => (
-                          <div key={post.id} className="bg-card border border-border/50 rounded-2xl p-5 active:scale-[0.99] transition-all cursor-pointer" onClick={() => { triggerHaptic(); openPostDetail(post); }}>
-                            {/* Post header */}
-                            <div className="flex items-center gap-3 mb-3">
-                              <div className="w-9 h-9 rounded-full bg-primary/20 flex items-center justify-center text-base">
-                                {post.profiles?.avatar_url || '😊'}
-                              </div>
-                              <div className="flex-1">
-                                <p className="text-sm font-bold">{post.profiles?.display_name || 'Learner'}</p>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-muted-foreground">{getTimeAgo(post.created_at)}</span>
-                                {canManageCommunity && (
-                                  <button
-                                    className="w-8 h-8 rounded-lg flex items-center justify-center text-destructive bg-destructive/10 active:bg-destructive/20 disabled:opacity-50"
-                                    disabled={moderatingTargetKey === `post_${post.id}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      triggerHaptic();
-                                      showConfirm({
-                                        title: 'Delete Post',
-                                        message: 'Delete this post for everyone? This cannot be undone.',
-                                        onConfirm: () => moderateCommunityItem({ targetType: 'post', targetId: post.id, reason: 'Admin removed community post' }),
-                                      });
-                                    }}
-                                    aria-label="Delete post"
-                                    title="Delete post"
-                                  >
-                                    {moderatingTargetKey === `post_${post.id}`
-                                      ? <Leapfrog size="12" speed="2.5" color="var(--destructive)" />
-                                      : <Icon icon="solar:trash-bin-trash-bold" className="text-sm" />}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* Activity badge + prompt + answer */}
-                            <div className={`inline-block px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider mb-2 ${
-                              post.activity_type === 'read_aloud' ? 'bg-chart-4/15 text-chart-4'
-                              : post.activity_type === 'translate' ? 'bg-chart-3/15 text-chart-3'
-                              : 'bg-blue-500/15 text-blue-400'
-                            }`}>
-                              {post.activity_type === 'read_aloud' ? 'Read Aloud' : post.activity_type === 'translate' ? 'Translate' : 'Daily Question'}
-                            </div>
-                            {post.prompt_text && <p className="text-xs text-muted-foreground mb-1.5 line-clamp-1">{post.prompt_text}</p>}
-                            {post.answer_text && <p className="text-sm font-arabic leading-snug line-clamp-2" dir="rtl">{post.answer_text}</p>}
-                            {post.audio_url && (
-                              <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-primary/10 mb-4" onClick={(e) => e.stopPropagation()}>
-                                <button
-                                  className="w-8 h-8 rounded-full bg-primary flex items-center justify-center flex-shrink-0 active:scale-95 transition-all"
-                                  onClick={() => { triggerHaptic(); playCommunityAudio(post.id, post.audio_url); }}
-                                >
-                                  <Icon icon={playingPostId === post.id ? "solar:pause-bold" : "solar:play-bold"} className="text-sm text-primary-foreground" />
-                                </button>
-                                <span className="text-[10px] text-primary/70 w-8 text-center flex-shrink-0">{playingPostId === post.id ? formatAudioTime(comAudioTime) : '0:00'}</span>
-                                <input
-                                  type="range"
-                                  min="0"
-                                  max="100"
-                                  step="0.1"
-                                  value={playingPostId === post.id ? comAudioProgress : 0}
-                                  onChange={(e) => { seekCommunityAudio(parseFloat(e.target.value), post.id); }}
-                                  className="community-audio-slider flex-1"
-                                />
-                                <span className="text-[10px] text-primary/70 w-8 text-center flex-shrink-0">{playingPostId === post.id && comAudioDuration ? formatAudioTime(comAudioDuration) : '--:--'}</span>
-                              </div>
-                            )}
-
-                            {/* Action buttons */}
-                            <div className="flex items-center gap-3 pt-3 border-t border-border/30">
-                              <button
-                                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 ${
-                                  userReactions[`post_${post.id}`] === 'perfect'
-                                    ? 'bg-green-500/15 text-green-500 border border-green-500/30'
-                                    : 'bg-muted/30 text-muted-foreground border border-transparent'
-                                }`}
-                                onClick={(e) => { e.stopPropagation(); triggerHaptic(); togglePerfectReaction(post.id); }}
-                              >
-                                <Icon icon="solar:like-bold" className="text-sm" />
-                                Perfect{post.perfect_count > 0 ? ` (${post.perfect_count})` : ''}
-                              </button>
-                              <button
-                                className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-muted/30 text-muted-foreground transition-all active:scale-95"
-                                onClick={(e) => { e.stopPropagation(); triggerHaptic(); openPostDetail(post); }}
-                              >
-                                <Icon icon="solar:pen-bold" className="text-sm" />
-                                {post.corrections_count > 0 ? `Corrections (${post.corrections_count})` : 'Suggest Correction'}
-                              </button>
-                              {user && post.user_id === user.id && !post.has_ai_feedback && (
-                                <button
-                                  className="ml-auto w-9 h-9 rounded-xl flex items-center justify-center bg-gradient-to-br from-violet-500/15 to-indigo-500/15 border border-violet-500/30 text-violet-400 active:scale-95 transition-all disabled:opacity-60"
-                                  disabled={aiFeedbackLoading.has(post.id)}
-                                  onClick={(e) => { e.stopPropagation(); triggerHaptic(); requestAiFeedback(post.id); }}
-                                  aria-label="Ask AI tutor"
-                                  title="Ask AI tutor"
-                                >
-                                  {aiFeedbackLoading.has(post.id)
-                                    ? <Leapfrog size="14" speed="2.5" color="#8b5cf6" />
-                                    : <Icon icon="solar:magic-stick-3-bold" className="text-base" />}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                        {communityHasMore && (
-                          <button
-                            className="w-full py-3 rounded-2xl bg-card border border-border/50 text-sm font-bold text-primary active:scale-[0.98] transition-all disabled:opacity-60 flex items-center justify-center gap-2"
-                            disabled={loadingMoreCommunityPosts}
-                            onClick={() => { triggerHaptic(); loadMoreCommunityPosts(); }}
-                          >
-                            {loadingMoreCommunityPosts
-                              ? <Leapfrog size="16" speed="2.5" color="var(--primary)" />
-                              : 'Load more'}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </section>
-
-                </main>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* ========== PROFILE TAB ========== */}
-        {activeTab === "profile" && (
-          <div data-tab="profile" key={`tab-${tabTransitionKey}`} className={`dashboard-pane ${tabDirection === 'back' ? 'tab-slide-left' : 'tab-slide-right'}`}>
-            <header className="px-6 pt-12 pb-6 flex items-center justify-between sticky top-0 z-20 bg-background backdrop-blur-xl">
-              <div className="flex items-center gap-3">
-                <div className="bg-primary/20 p-2 rounded-xl border border-primary/30">
-                  <Icon icon="solar:user-circle-bold" className="text-primary text-2xl" />
-                </div>
-                <h1 className="font-heading text-xl font-bold">Profile</h1>
-              </div>
-            </header>
-            <main className="px-6 space-y-8">
-              {/* Profile Card */}
-              <section>
-                <div className="bg-card rounded-[2rem] p-6 border border-border/50 shadow-md flex flex-col items-center text-center">
-                  <button
-                    className="relative w-20 h-20 rounded-full bg-primary/15 border-2 border-primary/30 flex items-center justify-center mb-4 active:scale-95 transition-all group"
-                    onClick={() => {
-                      triggerHaptic();
-                      setProfileSetupName(userProfile?.display_name || user.email?.split('@')[0] || 'Learner');
-                      setProfileSetupAvatar(userProfile?.avatar_url || '😊');
-                      setShowProfileSetup(true);
-                    }}
-                  >
-                    <span className="text-4xl">{userProfile?.avatar_url || '😊'}</span>
-                    <div className="absolute bottom-0 right-0 w-6 h-6 rounded-full bg-primary flex items-center justify-center shadow-md">
-                      <Icon icon="solar:pen-bold" className="text-[10px] text-primary-foreground" />
-                    </div>
-                  </button>
-                  <h2 className="font-heading text-xl font-bold">{userProfile?.display_name || user.email?.split("@")[0] || "Student"}</h2>
-                  <p className="text-sm text-muted-foreground">{user.email}</p>
-                  {userRoles.length > 0 && (
-                    <div className="flex flex-wrap justify-center gap-2 mt-4">
-                      {userRoles.filter(role => role !== 'student').map(role => (
-                        <span
-                          key={role}
-                          className={`px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                            role === 'admin'
-                              ? 'bg-destructive/15 text-destructive border border-destructive/30'
-                              : 'bg-primary/15 text-primary border border-primary/30'
-                          }`}
-                        >
-                          {role}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </section>
-
-              {/* Stats */}
-              <section className="grid grid-cols-2 gap-4">
-                <div className="bg-card p-5 rounded-[2rem] border border-border/50 flex flex-col items-center gap-2">
-                  <Icon icon="solar:book-bookmark-bold" className="text-primary text-2xl" />
-                  <span className="text-2xl font-heading font-bold">{completedLessonCount}/{allLessons.length}</span>
-                  <span className="text-xs text-muted-foreground font-medium text-center">Lessons completed</span>
-                </div>
-                <div
-                  className="bg-card p-5 rounded-[2rem] border border-border/50 flex flex-col items-center gap-2 cursor-pointer active:scale-95 transition-transform"
-                  onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setShowStreaksPage(true); }}
-                >
-                  <Icon icon="solar:fire-bold" className="text-secondary text-2xl" />
-                  <span className="text-2xl font-heading font-bold">{currentStreak}</span>
-                  <span className="text-xs text-muted-foreground font-medium text-center">Day Streak</span>
-                </div>
-              </section>
-
-              {/* Actions */}
-              <section className="space-y-3">
-                {canViewTeacherDashboard && (
-                  <button
-                    className="w-full bg-card p-4 rounded-2xl border border-border/50 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                    onClick={() => {
-                      triggerHaptic();
-                      setTransitionDirection("forward");
-                      setShowTeacherDashboard(true);
-                      loadTeacherDashboard();
-                    }}
-                  >
-                    <Icon icon="solar:shield-user-bold" className="text-primary text-xl" />
-                    <span className="font-medium text-sm">Teacher Dashboard</span>
-                    <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground ml-auto" />
-                  </button>
-                )}
-                <button
-                  className="w-full bg-card p-4 rounded-2xl border border-border/50 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                  onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setShowMyPosts(true); loadMyPosts(); }}
-                >
-                  <Icon icon="solar:chat-round-dots-bold" className="text-primary text-xl" />
-                  <span className="font-medium text-sm">My Community Posts</span>
-                  <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground ml-auto" />
-                </button>
-                <button
-                  className="w-full bg-card p-4 rounded-2xl border border-border/50 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                  onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setShowStreaksPage(true); }}
-                >
-                  <Icon icon="solar:fire-bold" className="text-secondary text-xl" />
-                  <span className="font-medium text-sm">View Streaks Calendar</span>
-                  <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground ml-auto" />
-                </button>
-                <button
-                  className="w-full bg-card p-4 rounded-2xl border border-border/50 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                  onClick={shareIhyaArabicApp}
-                >
-                  <Icon icon="solar:share-bold" className="text-primary text-xl" />
-                  <span className="font-medium text-sm">Share Ihya Arabic App</span>
-                  <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground ml-auto" />
-                </button>
-                <button
-                  className="w-full bg-card p-4 rounded-2xl border border-border/50 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                  onClick={() => { triggerHaptic(); setReportProblemText(""); setShowReportProblem(true); }}
-                >
-                  <Icon icon="solar:bug-bold" className="text-amber-500 text-xl" />
-                  <span className="font-medium text-sm">Report a Problem</span>
-                  <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground ml-auto" />
-                </button>
-                <button
-                  className="w-full bg-card p-4 rounded-2xl border border-border/50 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                  onClick={() => { triggerHaptic(); window.open(PRIVACY_POLICY_URL, '_system'); }}
-                >
-                  <Icon icon="solar:shield-check-bold" className="text-primary text-xl" />
-                  <span className="font-medium text-sm">Privacy Policy</span>
-                  <Icon icon="solar:alt-arrow-right-linear" className="text-muted-foreground ml-auto" />
-                </button>
-                <button
-                  className="w-full bg-destructive/10 p-4 rounded-2xl border border-destructive/20 flex items-center gap-4 text-left active:scale-[0.98] transition-all"
-                  onClick={() => { triggerHaptic(); setShowSignOutConfirm(true); }}
-                >
-                  <Icon icon="solar:logout-3-bold" className="text-destructive text-xl" />
-                  <span className="font-medium text-sm text-destructive">Sign Out</span>
-                </button>
-              </section>
-            </main>
-
-          </div>
-        )}
-
-        {/* My Community Posts Overlay — rendered outside tab conditionals so it works from any tab */}
-        {showLeaderboard && (
-            <div className={`fixed inset-0 z-50 bg-background flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-                <header className="px-6 pt-12 pb-4 flex items-center gap-3 sticky top-0 z-20 bg-background backdrop-blur-xl border-b border-border/30">
-                  <button className="w-10 h-10 rounded-full bg-muted/50 flex items-center justify-center active:scale-95 transition-all"
-                    onClick={() => { triggerHaptic(); setTransitionDirection("back"); setShowLeaderboard(false); }}>
-                    <Icon icon="solar:alt-arrow-left-linear" className="text-lg" />
-                  </button>
-                  <div className="flex items-center gap-2">
-                    <Icon icon="solar:cup-star-bold" className="text-xl text-amber-400" />
-                    <h1 className="font-heading text-lg font-bold">Top Contributors Last 3 days</h1>
-                  </div>
-                </header>
-                <div className="flex-1 overflow-y-auto px-6 py-4 pb-20">
-                  <p className="text-xs text-muted-foreground uppercase tracking-wider font-bold mb-3">This Week</p>
-                  {leaderboard.length === 0 ? (
-                    <div className="text-center py-16">
-                      <Icon icon="solar:cup-star-linear" className="text-4xl text-muted-foreground/40 mx-auto mb-3" />
-                      <p className="text-muted-foreground text-sm">No posts yet this week</p>
-                      <p className="text-muted-foreground/60 text-xs mt-1">Be the first to contribute!</p>
-                    </div>
-                  ) : (
-                    <div className="bg-card border border-border/50 rounded-2xl overflow-hidden">
-                      {leaderboard.map((entry, idx) => (
-                        <div key={entry.user_id} className={`flex items-center gap-3 px-4 py-4 ${idx < leaderboard.length - 1 ? 'border-b border-border/30' : ''}`}>
-                          <div className={`w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0 text-sm font-bold ${
-                            idx === 0 ? 'bg-amber-500/20 text-amber-400' : idx === 1 ? 'bg-slate-300/20 text-slate-400' : idx === 2 ? 'bg-orange-600/20 text-orange-500' : 'bg-muted/30 text-muted-foreground'
-                          }`}>
-                            {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : idx + 1}
-                          </div>
-                          <div className="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center text-lg flex-shrink-0">
-                            {entry.avatar_url || '😊'}
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-bold truncate">{entry.display_name}</p>
-                          </div>
-                          <span className="text-sm font-bold text-primary">{entry.count} {entry.count === 1 ? 'post' : 'posts'}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-            </div>
-        )}
-
-        {showTeacherDashboard && (
-            <div className={`fixed inset-0 z-50 bg-background flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-                <header className="px-6 pt-12 pb-4 flex items-center gap-3 sticky top-0 z-20 bg-background backdrop-blur-xl border-b border-border/30">
-                  <button
-                    className="w-10 h-10 rounded-full bg-muted/50 flex items-center justify-center active:scale-95 transition-all"
-                    onClick={() => { triggerHaptic(); setTransitionDirection("back"); setShowTeacherDashboard(false); }}
-                  >
-                    <Icon icon="solar:alt-arrow-left-linear" className="text-lg" />
-                  </button>
-                  <div className="flex-1 min-w-0">
-                    <h1 className="font-heading text-lg font-bold truncate">Teacher Dashboard</h1>
-                    <p className="text-[10px] text-muted-foreground uppercase tracking-wider mt-0.5">Student activity and progress</p>
-                  </div>
-                  <button
-                    className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
-                    onClick={() => { triggerHaptic(); loadTeacherDashboard(); }}
-                    disabled={loadingTeacherDashboard}
-                    aria-label="Refresh dashboard"
-                  >
-                    <Icon icon="solar:refresh-bold" className={`text-lg ${loadingTeacherDashboard ? 'animate-spin text-primary' : 'text-muted-foreground'}`} />
-                  </button>
-                </header>
-                <div className="flex-1 overflow-y-auto px-6 py-4 space-y-6 pb-20">
-                  {teacherDashboardError ? (
-                    <div className="bg-card border border-destructive/30 rounded-2xl p-5">
-                      <div className="flex items-start gap-3">
-                        <div className="w-10 h-10 rounded-xl bg-destructive/15 flex items-center justify-center flex-shrink-0">
-                          <Icon icon="solar:danger-triangle-bold" className="text-destructive text-lg" />
-                        </div>
-                        <div>
-                          <p className="text-sm font-bold text-foreground mb-1">Dashboard unavailable</p>
-                          <p className="text-sm text-muted-foreground">{teacherDashboardError}</p>
-                        </div>
-                      </div>
-                    </div>
-                  ) : loadingTeacherDashboard && !teacherDashboardData ? (
-                    <div className="flex justify-center py-12">
-                      <Leapfrog size="28" speed="2.5" color="var(--primary)" />
-                    </div>
-                  ) : (
-                    <>
-                      <section className="grid grid-cols-2 gap-3">
-                        <div className="bg-card border border-border/50 rounded-2xl p-4">
-                          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Students</p>
-                          <p className="font-heading text-3xl font-bold">{teacherDashboardData?.overview?.student_count ?? 0}</p>
-                        </div>
-                        <div className="bg-card border border-border/50 rounded-2xl p-4">
-                          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Active Today</p>
-                          <p className="font-heading text-3xl font-bold">{teacherDashboardData?.overview?.active_today ?? 0}</p>
-                        </div>
-                        <div className="bg-card border border-border/50 rounded-2xl p-4 col-span-2">
-                          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Book Lessons In Course</p>
-                          <p className="text-sm font-bold text-foreground">
-                            {teacherDashboardData?.overview?.total_book_lessons ?? 0} book
-                          </p>
-                          <p className="text-xs text-muted-foreground mt-1">Course progress is based on book lessons only.</p>
-                        </div>
-                      </section>
-
-                      <section>
-                        <div className="flex items-center justify-between mb-3">
-                          <h2 className="font-heading text-sm font-bold text-muted-foreground uppercase tracking-wider">Class Overview</h2>
-                          <span className="text-[10px] text-muted-foreground uppercase tracking-wider">Top 3 students</span>
-                        </div>
-                        <div className="space-y-3">
-                          {[
-                            {
-                              key: 'current_streak',
-                              title: 'Streak Leaders',
-                              subtitle: 'Current streak',
-                              accent: 'text-amber-400',
-                              icon: 'solar:fire-bold',
-                            },
-                            {
-                              key: 'minutes_last_7_days',
-                              title: 'Minutes Leaders',
-                              subtitle: 'Last 7 days',
-                              accent: 'text-primary',
-                              icon: 'solar:clock-circle-bold',
-                            },
-                            {
-                              key: 'posts_last_7_days',
-                              title: 'Post Leaders',
-                              subtitle: 'Active posts in 7 days',
-                              accent: 'text-blue-400',
-                              icon: 'solar:chat-round-dots-bold',
-                            },
-                          ].map((board) => {
-                            const leaders = getTeacherLeaderboard(board.key, 3);
-                            return (
-                              <div key={board.key} className="bg-card border border-border/50 rounded-2xl p-4">
-                                <div className="flex items-center gap-2 mb-3">
-                                  <Icon icon={board.icon} className={`text-lg ${board.accent}`} />
-                                  <div>
-                                    <p className="text-sm font-bold text-foreground">{board.title}</p>
-                                    <p className="text-[10px] text-muted-foreground uppercase tracking-wider">{board.subtitle}</p>
-                                  </div>
-                                </div>
-                                {leaders.length === 0 ? (
-                                  <p className="text-sm text-muted-foreground">No student data yet.</p>
-                                ) : (
-                                  <div className="space-y-2">
-                                    {leaders.map((student, idx) => (
-                                      <div key={`${board.key}_${student.user_id}`} className="flex items-center gap-3 rounded-xl bg-muted/30 border border-border/30 px-3 py-2.5">
-                                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold ${
-                                          idx === 0 ? 'bg-amber-500/15 text-amber-400' : idx === 1 ? 'bg-slate-300/15 text-slate-300' : 'bg-orange-600/15 text-orange-400'
-                                        }`}>
-                                          {idx + 1}
-                                        </div>
-                                        <div className="w-9 h-9 rounded-full bg-primary/15 border border-primary/30 flex items-center justify-center text-base flex-shrink-0">
-                                          {student.avatar_url || '😊'}
-                                        </div>
-                                        <div className="flex-1 min-w-0">
-                                          <p className="text-sm font-bold text-foreground truncate">{student.display_name || 'Learner'}</p>
-                                          <p className="text-[10px] text-muted-foreground">{student.email || 'Student'}</p>
-                                        </div>
-                                        <span className={`text-sm font-bold ${board.accent}`}>
-                                          {formatLeaderboardValue(board.key, student?.stats?.[board.key])}
-                                        </span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </section>
-
-                      <section>
-                        <div className="flex items-center justify-between mb-3">
-                          <h2 className="font-heading text-sm font-bold text-muted-foreground uppercase tracking-wider">Students</h2>
-                          <span className="text-[10px] text-muted-foreground uppercase tracking-wider">
-                            {teacherDashboardData?.students?.length
-                              ? `${Math.min(teacherStudentsVisible, teacherDashboardData.students.length)} of ${teacherDashboardData.students.length}`
-                              : (teacherDashboardData?.generated_at ? `Updated ${getTimeAgo(teacherDashboardData.generated_at)}` : '')}
-                          </span>
-                        </div>
-
-                        {!teacherDashboardData?.students?.length ? (
-                          <div className="bg-card border border-border/50 rounded-2xl p-8 text-center">
-                            <Icon icon="solar:users-group-rounded-linear" className="text-4xl text-muted-foreground/40 mx-auto mb-3" />
-                            <p className="text-sm text-muted-foreground">No students to show yet.</p>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="bg-card border border-border/50 rounded-2xl overflow-hidden divide-y divide-border/40">
-                              {teacherDashboardData.students.slice(0, teacherStudentsVisible).map((student) => {
-                                const isExpanded = expandedStudentId === student.user_id;
-                                return (
-                                  <div key={student.user_id}>
-                                    <button
-                                      type="button"
-                                      className="w-full flex items-center gap-3 px-4 py-3 text-left active:bg-muted/40 transition-colors"
-                                      onClick={() => {
-                                        triggerHaptic();
-                                        setExpandedStudentId(isExpanded ? null : student.user_id);
-                                      }}
-                                    >
-                                      <div className="w-9 h-9 rounded-full bg-primary/15 border border-primary/30 flex items-center justify-center text-base flex-shrink-0">
-                                        {student.avatar_url || '😊'}
-                                      </div>
-                                      <div className="flex-1 min-w-0">
-                                        <p className="text-sm font-bold text-foreground truncate">{student.display_name || 'Learner'}</p>
-                                      </div>
-                                      {student.stats?.was_active_today && (
-                                        <span className="w-2 h-2 rounded-full bg-green-500 flex-shrink-0" aria-label="Active today" />
-                                      )}
-                                      <Icon
-                                        icon="solar:alt-arrow-down-linear"
-                                        className={`text-base text-muted-foreground transition-transform ${isExpanded ? 'rotate-180' : ''}`}
-                                      />
-                                    </button>
-
-                                    {isExpanded && (
-                                      <div className="px-4 pb-4 pt-1 bg-muted/20">
-                                        <div className="flex items-center gap-2 flex-wrap mb-2">
-                                          {student.stats?.was_active_today && (
-                                            <span className="px-2 py-0.5 rounded-full bg-green-500/15 text-green-500 text-[9px] font-bold uppercase tracking-wider">Active today</span>
-                                          )}
-                                        </div>
-                                        {student.email && <p className="text-xs text-muted-foreground break-all">{student.email}</p>}
-                                        <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-[11px] text-muted-foreground">
-                                          <span>Last active {student.last_active_at ? getTimeAgo(student.last_active_at) : 'never'}</span>
-                                          <span>Joined {formatDashboardDate(student.joined_at)}</span>
-                                        </div>
-
-                                        <div className="grid grid-cols-2 gap-3 mt-4">
-                                          <div className="rounded-2xl bg-card border border-border/30 p-3">
-                                            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Time</p>
-                                            <p className="text-sm font-bold text-foreground">{formatMinutesSpent(student.stats?.minutes_today ?? 0)} today</p>
-                                            <p className="text-xs text-muted-foreground mt-1">{formatMinutesSpent(student.stats?.minutes_last_7_days ?? 0)} in 7 days</p>
-                                          </div>
-                                          <div className="rounded-2xl bg-card border border-border/30 p-3">
-                                            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Streak</p>
-                                            <p className="text-sm font-bold text-foreground">{student.stats?.current_streak ?? 0} day streak</p>
-                                            <p className="text-xs text-muted-foreground mt-1">{student.stats?.active_days_last_30 ?? 0} active days in 30</p>
-                                          </div>
-                                          <div className="rounded-2xl bg-card border border-border/30 p-3">
-                                            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Book Lessons</p>
-                                            <p className="text-sm font-bold text-foreground">
-                                              {student.stats?.book_lessons_completed ?? 0}/{teacherDashboardData?.overview?.total_book_lessons ?? 0}
-                                            </p>
-                                            <p className="text-xs text-muted-foreground mt-1">{student.stats?.book_progress_percent ?? 0}% complete</p>
-                                          </div>
-                                          <div className="rounded-2xl bg-card border border-border/30 p-3">
-                                            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Active Posts</p>
-                                            <p className="text-sm font-bold text-foreground">
-                                              {student.stats?.posts_last_7_days ?? 0} this week
-                                            </p>
-                                            <p className="text-xs text-muted-foreground mt-1">{student.stats?.total_posts ?? 0} total posts</p>
-                                          </div>
-                                          <div className="rounded-2xl bg-card border border-border/30 p-3">
-                                            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Daily Scenario</p>
-                                            <p className={`text-sm font-bold ${student.stats?.scenario_completed_today ? 'text-green-500' : 'text-foreground'}`}>
-                                              {student.stats?.scenario_completed_today ? 'Completed' : 'Not completed'}
-                                            </p>
-                                            <p className="text-xs text-muted-foreground mt-1">Today</p>
-                                          </div>
-                                          <div className="rounded-2xl bg-card border border-border/30 p-3">
-                                            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">Daily Picture</p>
-                                            <p className={`text-sm font-bold ${student.stats?.picture_completed_today ? 'text-green-500' : 'text-foreground'}`}>
-                                              {student.stats?.picture_completed_today ? 'Completed' : 'Not completed'}
-                                            </p>
-                                            <p className="text-xs text-muted-foreground mt-1">Today</p>
-                                          </div>
-                                        </div>
-
-                                        <div className="flex flex-wrap gap-3 mt-4 text-xs text-muted-foreground">
-                                          <span>Total time: <span className="text-foreground font-bold">{formatMinutesSpent(student.stats?.total_minutes ?? 0)}</span></span>
-                                          <span>Posts: <span className="text-foreground font-bold">{student.stats?.total_posts ?? 0}</span></span>
-                                          <span>Best streak: <span className="text-foreground font-bold">{student.stats?.longest_streak ?? 0}</span></span>
-                                        </div>
-
-                                        <div className="flex items-center justify-between gap-3 mt-4 pt-4 border-t border-border/30">
-                                          <span className="text-xs text-muted-foreground">
-                                            {student.stats?.was_active_today ? 'Active on the app today' : 'Not active today'}
-                                          </span>
-                                          <button
-                                            className="px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-bold active:scale-95 transition-all disabled:opacity-50"
-                                            disabled={!student.stats?.total_posts || (loadingTeacherStudentPosts && teacherSelectedStudent?.user_id === student.user_id)}
-                                            onClick={() => {
-                                              triggerHaptic();
-                                              loadTeacherStudentPosts(student);
-                                            }}
-                                          >
-                                            {loadingTeacherStudentPosts && teacherSelectedStudent?.user_id === student.user_id
-                                              ? 'Loading...'
-                                              : 'View Posts'}
-                                          </button>
-                                        </div>
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-
-                            {teacherStudentsVisible < teacherDashboardData.students.length && (
-                              <button
-                                type="button"
-                                className="w-full mt-4 px-4 py-3 rounded-2xl bg-card border border-border/50 text-sm font-bold text-foreground active:scale-[0.99] transition-all"
-                                onClick={() => {
-                                  triggerHaptic();
-                                  setTeacherStudentsVisible((n) => n + 50);
-                                }}
-                              >
-                                Load more ({teacherDashboardData.students.length - teacherStudentsVisible} remaining)
-                              </button>
-                            )}
-                          </>
-                        )}
-                      </section>
-                    </>
-                  )}
-                </div>
-            </div>
-        )}
-
-        {showTeacherStudentPosts && (
-            <div className={`fixed inset-0 z-[60] bg-background flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-                <header className="px-6 pt-12 pb-4 flex items-center gap-3 sticky top-0 z-20 bg-background backdrop-blur-xl border-b border-border/30">
-                  <button
-                    className="w-10 h-10 rounded-full bg-muted/50 flex items-center justify-center active:scale-95 transition-all"
-                    onClick={() => { triggerHaptic(); setTransitionDirection("back"); setShowTeacherStudentPosts(false); }}
-                  >
-                    <Icon icon="solar:alt-arrow-left-linear" className="text-lg" />
-                  </button>
-                  <div className="flex-1 min-w-0">
-                    <h1 className="font-heading text-lg font-bold truncate">{teacherSelectedStudent?.display_name || 'Student Posts'}</h1>
-                    <p className="text-[10px] text-muted-foreground uppercase tracking-wider mt-0.5">Community posts</p>
-                  </div>
-                  <button
-                    className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
-                    onClick={() => { triggerHaptic(); loadTeacherStudentPosts(teacherSelectedStudent); }}
-                    disabled={loadingTeacherStudentPosts || !teacherSelectedStudent?.user_id}
-                    aria-label="Refresh posts"
-                  >
-                    <Icon icon="solar:refresh-bold" className={`text-lg ${loadingTeacherStudentPosts ? 'animate-spin text-primary' : 'text-muted-foreground'}`} />
-                  </button>
-                </header>
-                <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4 pb-20">
-                  {teacherStudentPostsError ? (
-                    <div className="bg-card border border-destructive/30 rounded-2xl p-5">
-                      <p className="text-sm font-bold text-foreground mb-1">Could not load posts</p>
-                      <p className="text-sm text-muted-foreground">{teacherStudentPostsError}</p>
-                    </div>
-                  ) : loadingTeacherStudentPosts && teacherStudentPosts.length === 0 ? (
-                    <div className="flex justify-center py-12">
-                      <Leapfrog size="28" speed="2.5" color="var(--primary)" />
-                    </div>
-                  ) : teacherStudentPosts.length === 0 ? (
-                    <div className="text-center py-16">
-                      <Icon icon="solar:chat-round-dots-linear" className="text-4xl text-muted-foreground/40 mx-auto mb-3" />
-                      <p className="text-muted-foreground text-sm">No posts yet</p>
-                      <p className="text-muted-foreground/60 text-xs mt-1">This student has not posted to the community.</p>
-                    </div>
-                  ) : (
-                    teacherStudentPosts.map(post => (
-                      <div
-                        key={post.id}
-                        className="bg-card border border-border/50 rounded-2xl p-5 active:scale-[0.99] transition-all cursor-pointer"
-                        onClick={() => { triggerHaptic(); openTeacherStudentPost(post); }}
-                      >
-                        <div className="flex items-center justify-between mb-2 gap-3">
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            post.activity_type === 'read_aloud' ? 'bg-chart-4/15 text-chart-4' :
-                            post.activity_type === 'translate' ? 'bg-primary/15 text-primary' :
-                            'bg-secondary/15 text-secondary'
-                          }`}>
-                            {post.activity_type === 'read_aloud' ? 'Read Aloud' : post.activity_type === 'translate' ? 'Translate' : 'Daily Question'}
-                          </span>
-                          <span className="text-[10px] text-muted-foreground">{getTimeAgo(post.created_at)}</span>
-                        </div>
-                        <p className="text-xs text-muted-foreground mb-1 line-clamp-2">{post.prompt_text}</p>
-                        {post.answer_text && (
-                          <p className="text-sm font-medium mb-2 line-clamp-3" dir="rtl" lang="ar" style={{ fontFamily: 'var(--font-arabic)' }}>
-                            {post.answer_text}
-                          </p>
-                        )}
-                        {post.audio_url && (
-                          <div className="flex items-center gap-1.5 mb-2">
-                            <Icon icon="solar:microphone-bold" className="text-xs text-primary/60" />
-                            <span className="text-[10px] text-primary/60">Audio attached</span>
-                          </div>
-                        )}
-                        <div className="flex items-center justify-between mt-3 pt-3 border-t border-border/30">
-                          <div className="flex flex-wrap gap-3 text-[10px] text-muted-foreground">
-                            <span>{post.perfect_count || 0} perfect</span>
-                            <span>{post.corrections_count || 0} corrections</span>
-                          </div>
-                          <span className="text-xs font-bold text-primary">Open</span>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-            </div>
-        )}
-
-        {showMyPosts && (
-            <div className={`fixed inset-0 z-50 bg-background flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-                <header className="px-6 pt-12 pb-4 flex items-center gap-3 sticky top-0 z-20 bg-background backdrop-blur-xl border-b border-border/30">
-                  <button className="w-10 h-10 rounded-full bg-muted/50 flex items-center justify-center active:scale-95 transition-all"
-                    onClick={() => { triggerHaptic(); setTransitionDirection("back"); setShowMyPosts(false); }}>
-                    <Icon icon="solar:alt-arrow-left-linear" className="text-lg" />
-                  </button>
-                  <h1 className="font-heading text-lg font-bold">My Community Posts</h1>
-                </header>
-                <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4 pb-20">
-                  {loadingMyPosts ? (
-                    <div className="flex justify-center py-12">
-                      <Leapfrog size="28" speed="2.5" color="var(--primary)" />
-                    </div>
-                  ) : myPosts.length === 0 ? (
-                    <div className="text-center py-16">
-                      <Icon icon="solar:chat-round-dots-linear" className="text-4xl text-muted-foreground/40 mx-auto mb-3" />
-                      <p className="text-muted-foreground text-sm">No posts yet</p>
-                      <p className="text-muted-foreground/60 text-xs mt-1">Complete community exercises to post!</p>
-                    </div>
-                  ) : (
-                    myPosts.map(post => (
-                      <div key={post.id} className="bg-card border border-border/50 rounded-2xl p-5">
-                        <div className="flex items-center justify-between mb-2">
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            post.activity_type === 'read_aloud' ? 'bg-chart-4/15 text-chart-4' :
-                            post.activity_type === 'translate' ? 'bg-primary/15 text-primary' :
-                            'bg-secondary/15 text-secondary'
-                          }`}>
-                            {post.activity_type === 'read_aloud' ? 'Read Aloud' : post.activity_type === 'translate' ? 'Translate' : 'Daily Question'}
-                          </span>
-                          <span className="text-[10px] text-muted-foreground">{getTimeAgo(post.created_at)}</span>
-                        </div>
-                        <p className="text-xs text-muted-foreground mb-1">{post.prompt_text}</p>
-                        {post.answer_text && (
-                          <p className="text-sm font-medium mb-2" dir="rtl" lang="ar" style={{ fontFamily: 'var(--font-arabic)' }}>
-                            {post.answer_text}
-                          </p>
-                        )}
-                        {post.audio_url && (
-                          <div className="flex items-center gap-1.5 mb-2">
-                            <Icon icon="solar:microphone-bold" className="text-xs text-primary/60" />
-                            <span className="text-[10px] text-primary/60">Audio attached</span>
-                          </div>
-                        )}
-                        <div className="flex items-center justify-between mt-3 pt-3 border-t border-border/30">
-                          <span className="text-[10px] text-muted-foreground/60">
-                            {post.perfect_count > 0 ? `${post.perfect_count} perfect` : ''}
-                          </span>
-                          <button
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-destructive/10 text-destructive text-xs font-medium active:scale-95 transition-all disabled:opacity-50"
-                            disabled={deletingPostId === post.id}
-                            onClick={() => {
-                              triggerHaptic();
-                              showConfirm({
-                                title: 'Delete Post',
-                                message: 'Delete this post? This cannot be undone.',
-                                onConfirm: () => deleteMyPost(post.id),
-                              });
-                            }}
-                          >
-                            {deletingPostId === post.id ? (
-                              <Leapfrog size="14" speed="2.5" color="var(--destructive)" />
-                            ) : (
-                              <><Icon icon="solar:trash-bin-trash-bold" className="text-sm" />Delete</>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-            </div>
-        )}
-
-        <PrimaryNavigation activeTab={activeTab}
-          hidden={((communityView === 'post_detail' || communityView === 'exercise') && activeTab === 'community') || (activeTab === 'community' && activeExerciseType) || showMyPosts || showLeaderboard || showTeacherDashboard || showTeacherStudentPosts}
-          onNavigate={tab => {
-            triggerHaptic();
-            switchTab(tab);
-            if (tab === 'community') {
-              if (!dailyExercises) loadDailyExercises();
-              loadCommunityPosts(communityFilter);
-              loadLeaderboard();
-            }
-          }}
-        />
-
-        {/* Sign Out Confirmation Modal */}
-        {showReportProblem && (
-          <div
-            className="fixed inset-0 z-[9999] bg-black/60 flex items-center justify-center p-6"
-            onClick={() => { if (!reportProblemSubmitting) { triggerHaptic(); setShowReportProblem(false); } }}
-          >
-            <div className="bg-card rounded-3xl p-6 max-w-sm w-full border border-border shadow-2xl" onClick={(e) => e.stopPropagation()}>
-              <div className="flex items-center gap-3 mb-1">
-                <Icon icon="solar:bug-bold" className="text-amber-500 text-xl" />
-                <h3 className="font-heading text-lg font-bold">Report a Problem</h3>
-              </div>
-              <p className="text-sm text-muted-foreground mb-4">Tell us what went wrong and we'll look into it.</p>
-              <textarea
-                className="w-full bg-muted/30 border border-border/50 rounded-xl px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-primary/50 mb-1 resize-none"
-                placeholder="Describe the problem..."
-                rows={5}
-                maxLength={4000}
-                value={reportProblemText}
-                onChange={(e) => setReportProblemText(e.target.value)}
-                disabled={reportProblemSubmitting}
-              />
-              <p className="text-[10px] text-muted-foreground text-right mb-4">{reportProblemText.length}/4000</p>
-              <div className="flex gap-3">
-                <button
-                  className="flex-1 py-3 rounded-xl border border-border font-bold text-sm text-foreground bg-muted active:scale-[0.97] transition-all disabled:opacity-50"
-                  onClick={() => { triggerHaptic(); setShowReportProblem(false); }}
-                  disabled={reportProblemSubmitting}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="flex-1 py-3 rounded-xl font-bold text-sm text-primary-foreground bg-primary active:scale-[0.97] transition-all disabled:opacity-50"
-                  onClick={() => { triggerHaptic(); submitReportProblem(); }}
-                  disabled={reportProblemSubmitting || !reportProblemText.trim()}
-                >
-                  {reportProblemSubmitting ? 'Sending...' : 'Send'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {showSignOutConfirm && (
-          <div className="fixed inset-0 z-[9999] bg-black/60 flex items-center justify-center p-6" onClick={() => { triggerHaptic(); setShowSignOutConfirm(false); }}>
-            <div className="bg-card rounded-3xl p-6 max-w-sm w-full border border-border shadow-2xl" onClick={(e) => e.stopPropagation()}>
-              <h3 className="font-heading text-lg font-bold mb-2">Sign out?</h3>
-              <p className="text-sm text-muted-foreground mb-6">Are you sure you want to sign out?</p>
-              <div className="flex gap-3">
-                <button
-                  className="flex-1 py-3 rounded-xl border border-border font-bold text-sm text-foreground bg-muted active:scale-[0.97] transition-all"
-                  onClick={() => { triggerHaptic(); setShowSignOutConfirm(false); }}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-destructive active:scale-[0.97] transition-all"
-                  onClick={() => { setShowSignOutConfirm(false); handleSignOut(); }}
-                >
-                  Sign out
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Profile Setup Modal */}
-        {showProfileSetup && (
-          <div className="fixed inset-0 z-[9999] bg-black/60 flex items-center justify-center p-6" onClick={() => { if (userProfile) setShowProfileSetup(false); }}>
-            <div className="bg-card rounded-3xl p-6 max-w-sm w-full border border-border shadow-2xl" onClick={(e) => e.stopPropagation()}>
-              <h3 className="font-heading text-lg font-bold mb-1">{userProfile?.avatar_url ? 'Edit Profile' : 'Set up your profile'}</h3>
-              <p className="text-sm text-muted-foreground mb-5">Choose a name and avatar for the community.</p>
-
-              <div className="flex justify-center mb-4">
-                <div className="w-20 h-20 rounded-full bg-primary/20 border-2 border-primary/40 flex items-center justify-center text-4xl">
-                  {profileSetupAvatar || '😊'}
-                </div>
-              </div>
-              <div className="grid grid-cols-8 gap-2 mb-5">
-                {AVATAR_OPTIONS.map(emoji => (
-                  <button
-                    key={emoji}
-                    className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg transition-all active:scale-90 ${
-                      profileSetupAvatar === emoji ? 'bg-primary/20 border-2 border-primary' : 'bg-muted/30 border border-border/30'
-                    }`}
-                    onClick={() => { triggerHaptic(); setProfileSetupAvatar(emoji); }}
-                  >
-                    {emoji}
-                  </button>
-                ))}
-              </div>
-
-              <input
-                type="text"
-                className="w-full bg-muted/30 border border-border/50 rounded-xl px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-primary/50 mb-5"
-                placeholder="Display name"
-                value={profileSetupName}
-                onChange={(e) => setProfileSetupName(e.target.value)}
-                maxLength={20}
-              />
-
-              <button
-                className="w-full bg-primary text-primary-foreground font-bold py-3.5 rounded-xl active:scale-[0.98] transition-all disabled:opacity-50"
-                disabled={!profileSetupName.trim()}
-                onClick={() => { triggerHaptic(); saveUserProfile(); }}
-              >
-                Save Profile
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Report Abuse Modal */}
-        {showReportModal && (
-          <div className="fixed inset-0 z-[9999] bg-black/60 flex items-center justify-center p-6" onClick={() => { triggerHaptic(); setShowReportModal(false); setReportTarget(null); setReportReason(''); }}>
-            <div className="bg-card rounded-3xl p-6 max-w-sm w-full border border-border shadow-2xl" onClick={(e) => e.stopPropagation()}>
-              <h3 className="font-heading text-lg font-bold mb-1">Report Content</h3>
-              <p className="text-sm text-muted-foreground mb-4">Tell us why this content is inappropriate.</p>
-              <textarea
-                className="w-full bg-muted/30 border border-border/50 rounded-xl px-4 py-3 text-sm text-foreground placeholder:text-muted-foreground/50 resize-none focus:outline-none focus:border-primary/50 mb-4"
-                rows={3}
-                placeholder="Describe the issue..."
-                value={reportReason}
-                onChange={(e) => setReportReason(e.target.value)}
-              />
-              <div className="flex gap-3">
-                <button
-                  className="flex-1 py-3 rounded-xl border border-border font-bold text-sm text-foreground bg-muted active:scale-[0.97] transition-all"
-                  onClick={() => { triggerHaptic(); setShowReportModal(false); setReportTarget(null); setReportReason(''); }}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="flex-1 py-3 rounded-xl font-bold text-sm text-white bg-destructive active:scale-[0.97] transition-all disabled:opacity-50"
-                  disabled={!reportReason.trim()}
-                  onClick={() => { triggerHaptic(); submitReport(); }}
-                >
-                  Report
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Custom Confirm Modal */}
-        {confirmModal && (
-          <div className="confirm-overlay" onClick={() => setConfirmModal(null)}>
-            <div className="confirm-dialog" onClick={(e) => e.stopPropagation()}>
-              <div className={`confirm-icon ${confirmModal.variant === 'warning' ? 'warning' : 'danger'}`}>
-                <Icon icon={confirmModal.variant === 'warning' ? 'solar:danger-triangle-bold' : 'solar:trash-bin-trash-bold'} />
-              </div>
-              <h3 className="confirm-title">{confirmModal.title}</h3>
-              <p className="confirm-message">{confirmModal.message}</p>
-              <div className="confirm-actions">
-                <button className="confirm-btn confirm-btn-cancel" onClick={() => { triggerHaptic(); setConfirmModal(null); }}>
-                  Cancel
-                </button>
-                <button
-                  className={`confirm-btn ${confirmModal.variant === 'warning' ? 'confirm-btn-warning' : 'confirm-btn-danger'}`}
-                  onClick={() => { triggerHaptic(); confirmModal.onConfirm(); setConfirmModal(null); }}
-                >
-                  {confirmModal.confirmLabel || 'Delete'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Daily-Limit Reached Modal */}
-        {limitModal && (
-          <div className="confirm-overlay" onClick={() => setLimitModal(null)}>
-            <div className="confirm-dialog" onClick={(e) => e.stopPropagation()}>
-              <div className="confirm-icon warning">
-                <Icon icon="solar:hourglass-bold" />
-              </div>
-              <h3 className="confirm-title">{limitModal.title || 'Daily limit reached'}</h3>
-              <p className="confirm-message">{limitModal.message}</p>
-              <div className="confirm-actions">
-                <button
-                  className="confirm-btn confirm-btn-warning"
-                  onClick={() => { triggerHaptic(); setLimitModal(null); }}
-                  style={{ width: '100%' }}
-                >
-                  Got it
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Global Transition Overlay */}
-        {transitioning && (
-          <div className="transition-overlay">
-            <div className="transition-card">
-              <Leapfrog size="40" speed="2.5" color="var(--primary)" />
-            </div>
-          </div>
-        )}
+      <div className="app-dashboard min-h-screen bg-background text-foreground">
+        <div data-tab={activeTab} key={`tab-${tabTransitionKey}`} className="dashboard-pane tab-slide-right">
+          {tabs[activeTab]()}
+        </div>
+        {showExercise && renderExercise()}
+        {showPost && renderPostDetail()}
+        {page && <div className="ui-overlay">{page()}</div>}
+        <PrimaryNavigation activeTab={activeTab} hidden={!!(page || showPost || showExercise)} onNavigate={(tab) => { triggerHaptic(); navigateToTab(tab); }} />
       </div>
     );
   }
 
-  // ---------- SPEAKING LESSON RUNNER SCREEN ----------
+  // ---------- SPEAKING PRACTICE ----------
 
-  if (activeSpeakingLesson && speakingLessonItems.length > 0) {
-    const currentItem = speakingLessonItems[currentSpeakingItemIndex];
-    const isLastItem = currentSpeakingItemIndex === speakingLessonItems.length - 1;
-    const progressPercent = ((currentSpeakingItemIndex) / speakingLessonItems.length) * 100;
+  function renderSpeakingModes() {
+    return (
+      <Screen header={<ScreenHeader title="Speaking practice" onBack={goBack} />}>
+        {loadingSpeakingModes ? <Loading label="Loading…" /> : speakingModes.length === 0 ? (
+          <StatusMessage icon="solar:microphone-3-bold" title="No speaking practice yet" message="Check back soon." />
+        ) : speakingModes.map((mode) => {
+          const isSelected = selectedSpeakingMode === mode.id;
+          return (
+            <section key={mode.id} className="ui-card is-flush">
+              <button type="button" className="ui-list-row" aria-expanded={isSelected} onClick={tap(() => loadSpeakingLessons(mode.id))}>
+                <IconTile icon="solar:microphone-3-bold" />
+                <span>{mode.name || 'Practice'}{mode.description && <p>{mode.description}</p>}</span>
+                <Icon icon="solar:alt-arrow-down-linear" className={`ui-chevron transition-transform ${isSelected ? 'rotate-180' : ''}`} />
+              </button>
+              {isSelected && (
+                <div className="course-lessons">
+                  {loadingSpeakingLessons ? <Loading compact /> : speakingLessons.length === 0 ? <p className="p-3">No lessons yet.</p> : speakingLessons.map((lesson) => {
+                    const completed = isSpeakingLessonCompleted(lesson.id);
+                    return (
+                      <button key={lesson.id} type="button" className="lesson-row" onClick={() => openSpeakingLesson(lesson)}>
+                        <IconTile tone={completed ? 'success' : 'primary'} icon={completed ? 'solar:check-circle-bold' : 'solar:microphone-3-bold'} />
+                        <span className="ui-grow"><strong>{lesson.title}</strong>{lesson.prompt_text && <small>{lesson.prompt_text}</small>}</span>
+                        <Icon icon="solar:alt-arrow-right-linear" className="ui-chevron" />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </Screen>
+    );
+  }
 
-    // Speaking Lesson Complete Screen
+  function renderSpeakingLesson() {
+    const title = activeSpeakingLesson.title || "Speaking practice";
+    if (speakingLessonItems.length === 0) {
+      return <Screen center header={<ScreenHeader title={title} onBack={goBack} />}><Loading label="Loading lesson…" /></Screen>;
+    }
     if (speakingLessonComplete) {
       return (
-        <div className="celebration-fullpage">
-          <audio autoPlay>
-            <source src="/Quiz pass123.mp3" type="audio/mpeg" />
-          </audio>
-
-          <div className="celebration-lottie">
-            <DotLottieReact
-              src="/animations/done.lottie"
-              loop
-              autoplay
-              style={{ width: '260px', height: '260px' }}
-            />
+        <Screen center footer={<Button block onClick={goBack}>Continue</Button>}>
+          <audio autoPlay src="/Quiz pass123.mp3" />
+          <StatusMessage celebrate title="Speaking complete" arabic="أحسنت!" message={`You practised ${speakingLessonItems.length} phrases.`} />
+        </Screen>
+      );
+    }
+    const item = speakingLessonItems[currentSpeakingItemIndex];
+    const isLast = currentSpeakingItemIndex === speakingLessonItems.length - 1;
+    const isTranslate = currentSpeakingModeType === 'speaking_translate';
+    const clearAttempt = () => {
+      setSpeakingItemCorrect(false);
+      setSpeechFeedback(null);
+      setSpokenText("");
+      setSpeechError("");
+      setAiFeedback(null);
+    };
+    const next = tap(() => {
+      if (isLast) {
+        setSpeakingLessonComplete(true);
+        playCelebrationSound();
+        saveSpeakingLessonProgress(activeSpeakingLesson.id);
+        return;
+      }
+      setTransitionDirection("forward");
+      setCurrentSpeakingItemIndex((index) => index + 1);
+      clearAttempt();
+    });
+    return (
+      <Screen
+        contentKey={currentSpeakingItemIndex}
+        header={<ScreenHeader title={title} onBack={goBack} progress={(currentSpeakingItemIndex / speakingLessonItems.length) * 100} />}
+        footer={speechFeedback && !isCheckingAnswer ? (
+          <>
+            {!speakingItemCorrect && <Button variant="secondary" className="flex-1" onClick={tap(clearAttempt)}>Try again</Button>}
+            <Button className="flex-1" onClick={next}>{!speakingItemCorrect ? 'Skip' : isLast ? 'Finish' : 'Continue'}</Button>
+          </>
+        ) : null}
+      >
+        <p className="ui-eyebrow text-center">{isTranslate ? 'Say this in Arabic' : 'Say this phrase'}</p>
+        <PhraseCard arabic={isTranslate ? null : item.arabic_text} english={item.english_text} />
+        {!speechFeedback && (
+          <div className="ui-recorder">
+            <MicButton recording={isRecording} loading={isCheckingAnswer} onClick={tap(() => (isRecording ? stopRecording() : (clearAttempt(), startRecording())))} />
+            <p role="status">{isCheckingAnswer ? 'Checking your answer…' : isRecording ? 'Recording… tap to stop' : 'Tap to record'}</p>
+            {!isTranslate && !isRecording && <Button variant="tint" size="sm" icon="solar:volume-loud-bold" onClick={tap(() => speakArabic(item.arabic_text))}>Listen first</Button>}
           </div>
+        )}
+        {speechError && <p className="ui-error" role="alert">{speechError}</p>}
+        {renderSpeechFeedback({ expected: isTranslate ? item.arabic_text : null })}
+        {loadingAiFeedback && <Loading compact label="Preparing feedback…" />}
+        {aiFeedback && !loadingAiFeedback && (
+          <div className="ui-card ui-stack">
+            <h3>AI tutor feedback</h3>
+            {aiFeedback.feedback && <p>{aiFeedback.feedback}</p>}
+            {aiFeedback.corrections?.map((correction, index) => (
+              <div key={index} className="ui-stack">
+                <div className="ui-callout is-danger"><strong>You said</strong><p dir="rtl" lang="ar">{correction.said}</p></div>
+                <div className="ui-callout is-success"><strong>Better</strong><p dir="rtl" lang="ar">{correction.better}</p></div>
+                {correction.explanation && <p>{correction.explanation}</p>}
+              </div>
+            ))}
+            {aiFeedback.encouragement && <p>{aiFeedback.encouragement}</p>}
+          </div>
+        )}
+      </Screen>
+    );
+  }
 
-          <h1 className="celebration-title-grand">Speaking Complete!</h1>
-          <p className="celebration-subtitle-grand">
-            Great job practicing your pronunciation
-          </p>
+  // ---------- WORD OF THE DAY ----------
 
-          <div className="celebration-stats">
-            <div className="stat-item">
-              <span className="stat-value">{toArabicNum(speakingLessonItems.length)}</span>
-              <span className="stat-label">Phrases Practiced</span>
+  function renderWordOfTheDay() {
+    const title = "Word of the Day";
+    if (loadingWotd) {
+      return <Screen center header={<ScreenHeader title={title} onBack={goBack} />}><Loading label="Loading today's word…" /></Screen>;
+    }
+    if (!currentWotd) {
+      return (
+        <Screen center header={<ScreenHeader title={title} onBack={goBack} />} footer={<Button block onClick={tap(loadWordOfTheDay)}>Try again</Button>}>
+          <StatusMessage icon="solar:sun-bold" title="No word to show" message="Check your connection, then try again." />
+        </Screen>
+      );
+    }
+
+    const steps = 2 + wotdExamples.length;
+    const goTo = (phase) => tap(() => { setTransitionDirection("forward"); setWotdPhase(phase); });
+
+    if (wotdPhase === "intro") {
+      return (
+        <Screen center back={goingBack} contentKey="intro" header={<ScreenHeader title={title} onBack={goBack} />} footer={<Button block onClick={goTo("word")}>Start</Button>}>
+          <StatusMessage icon="solar:sun-bold" arabic="كلمة اليوم" title="Today's phrase" message="Learn one phrase and see how it is used." />
+        </Screen>
+      );
+    }
+    if (wotdPhase === "word") {
+      return (
+        <Screen
+          center
+          back={goingBack}
+          contentKey="word"
+          header={<ScreenHeader title={title} onBack={goBack} progress={(1 / steps) * 100} />}
+          footer={<CarouselActions onPrevious={goBack} onListen={tap(() => speakAiAudio(currentWotd.arabic_text))} onNext={goTo(wotdExamples.length > 0 ? "examples" : "complete")} nextLabel={wotdExamples.length > 0 ? "See examples" : "Finish"} />}
+        >
+          <PhraseCard arabic={currentWotd.arabic_text} transliteration={currentWotd.transliteration} english={currentWotd.english_text} />
+        </Screen>
+      );
+    }
+    if (wotdPhase === "examples" && wotdExamples[wotdExampleIndex]) {
+      const example = wotdExamples[wotdExampleIndex];
+      const isLast = wotdExampleIndex === wotdExamples.length - 1;
+      return (
+        <Screen
+          center
+          back={goingBack}
+          contentKey={`example-${wotdExampleIndex}`}
+          header={<ScreenHeader title={`Example ${wotdExampleIndex + 1} of ${wotdExamples.length}`} onBack={goBack} progress={((2 + wotdExampleIndex) / steps) * 100} />}
+          footer={<CarouselActions onPrevious={goBack} onListen={tap(() => speakAiAudio(example.example_arabic))} onNext={isLast ? goTo("complete") : tap(() => { setTransitionDirection("forward"); setWotdExampleIndex((index) => index + 1); })} nextLabel={isLast ? "Finish" : "Next"} />}
+        >
+          <PhraseCard size="md" arabic={example.example_arabic} english={example.example_english} note={example.notes} />
+        </Screen>
+      );
+    }
+    return (
+      <Screen
+        center
+        contentKey="complete"
+        header={<ScreenHeader title={title} onBack={goBack} close />}
+        footer={<>
+          <IconButton icon="solar:share-bold" label="Share the app" className="is-large" onClick={shareIhyaArabicApp} />
+          <Button className="flex-1" onClick={goBack}>Back to home</Button>
+        </>}
+      >
+        <StatusMessage celebrate title="Well done" message="Come back tomorrow for a new phrase." />
+        <PhraseCard size="md" arabic={currentWotd.arabic_text} english={currentWotd.english_text} />
+      </Screen>
+    );
+  }
+
+  // ---------- PICTURE OF THE DAY ----------
+
+  function renderPictureVocabHint() {
+    return (
+      <div className="ui-stack">
+        <SectionTitle title="Useful words">
+          <IconButton icon="solar:close-circle-linear" label="Hide useful words" tone="quiet" onClick={tap(() => setShowPictureHint(false))} />
+        </SectionTitle>
+        <div className="hint-list">
+          {pictureVocab.map((item, index) => (
+            <div key={index}>
+              <strong dir="rtl" lang="ar">{item.arabic_text || item.arabic}</strong>
+              <small>{item.english_text || item.english}</small>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const listenTo = (text) => <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" onClick={() => { triggerHapticOnly(); speakArabic(text); }} />;
+
+  function renderChallenge(step, index) {
+    const isCorrection = step.type === 'correction_challenge';
+    const result = challengeResult[index];
+    const done = challengeCompleted[index];
+    const isCurrent = index === pictureFeedbackIndex;
+    return (
+      <>
+        <Badge>{isCorrection ? 'Practise a correction' : 'Follow-up question'}</Badge>
+        {isCorrection ? (
+          <>
+            {step.instruction && <p>{step.instruction}</p>}
+            <div className="ui-callout is-danger"><strong>You said</strong><p dir="rtl" lang="ar">{step.original}</p></div>
+            <div className="ui-callout is-success flex items-center gap-3">
+              <div className="ui-grow"><strong className="text-[13px]">Say this</strong><p dir="rtl" lang="ar">{step.corrected}</p></div>
+              {listenTo(step.corrected)}
+            </div>
+          </>
+        ) : (
+          <>
+            <p dir="rtl" lang="ar" className="post-answer">{step.prompt}</p>
+            {step.promptTranslation && <p>{step.promptTranslation}</p>}
+            {step.starterWords?.length > 0 && (
+              <div className="ui-chips" dir="rtl" lang="ar">{step.starterWords.map((word, wordIndex) => <span key={wordIndex} className="ui-callout ui-arabic !py-1 text-lg">{word}</span>)}</div>
+            )}
+            {!step.starterWords && step.hint && <p dir="rtl" lang="ar" className="ui-arabic">{step.hint}</p>}
+          </>
+        )}
+        {result && (!done || result.good || !isCorrection) && (
+          <div className={`ui-callout ${result.good ? 'is-success' : 'is-danger'}`} role="status"><p>{result.feedback}</p></div>
+        )}
+        {done && !result && <Badge tone="muted">Skipped</Badge>}
+        {isCurrent && !done && (
+          <div className="ui-recorder">
+            <MicButton
+              recording={challengeRecording}
+              loading={challengeChecking}
+              seconds={isCorrection ? 10 : 60}
+              onClick={tap(() => (challengeRecording ? stopChallengeRecording(index) : startChallengeRecording(index)))}
+            />
+            <p role="status">{challengeChecking ? 'Checking your answer…' : challengeRecording ? 'Recording… tap to stop' : result ? 'Tap to try again' : 'Tap to record'}</p>
+            {!challengeRecording && !challengeChecking && (
+              <Button variant="ghost" size="sm" onClick={tap(() => setChallengeCompleted((previous) => ({ ...previous, [index]: true })))}>Skip</Button>
+            )}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  const vocabUsageLabel = (used, total) => {
+    const ratio = used / (total || 1);
+    if (ratio >= 0.75) return 'You used most of the words';
+    return ratio >= 0.5 ? 'You used a good number of the words' : 'You used some of the words';
+  };
+
+  function renderFeedbackStep(step, index) {
+    if (step.type === 'correction_challenge' || step.type === 'speak_challenge') return renderChallenge(step, index);
+    if (step.type === 'improvement') {
+      return (
+        <>
+          <Badge tone="accent">Take it further</Badge>
+          <p className="!text-foreground">{step.suggestion}</p>
+          {step.example && (
+            <div className="ui-callout is-primary flex items-center gap-3">
+              <p dir="rtl" lang="ar" className="ui-grow">{step.example}</p>
+              {listenTo(step.example)}
+            </div>
+          )}
+        </>
+      );
+    }
+    if (step.type === 'vocab_check') {
+      return (
+        <>
+          <Badge tone="success">Useful words</Badge>
+          <h3>{vocabUsageLabel(step.used?.length ?? 0, pictureVocab.length)}</h3>
+          {step.used?.length > 0 && <div className="ui-callout is-success"><strong>Used</strong><p dir="rtl" lang="ar">{step.used.join('، ')}</p></div>}
+          {step.missed?.length > 0 && <div className="ui-callout"><strong>Try next time</strong><p dir="rtl" lang="ar">{step.missed.join('، ')}</p></div>}
+        </>
+      );
+    }
+    return (
+      <>
+        {step.snippet && <p dir="rtl" lang="ar" className="post-answer">{step.snippet}</p>}
+        <p className="!text-foreground">{step.analysis}</p>
+        {step.tip && <div className="ui-callout is-primary"><strong><Icon icon="solar:lightbulb-bolt-bold" />Tip</strong><p>{step.tip}</p></div>}
+        {step.teach && (
+          <div className="ui-callout is-success flex items-center gap-3">
+            <div className="ui-grow"><strong className="text-[13px]">{step.teach.label}</strong><p dir="rtl" lang="ar">{step.teach.arabic}</p><p>{step.teach.english}</p></div>
+            {listenTo(step.teach.arabic)}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  function renderPictureOfTheDay() {
+    const pageTitle = "Picture of the Day";
+    if (loadingPictureLessons) {
+      return <Screen center header={<ScreenHeader title={pageTitle} onBack={goBack} />}><Loading label="Loading today's picture…" /></Screen>;
+    }
+    if (!activePictureLesson) {
+      return (
+        <Screen center header={<ScreenHeader title={pageTitle} onBack={goBack} />} footer={<Button block onClick={tap(loadPictureOfTheDay)}>Try again</Button>}>
+          <StatusMessage icon="solar:gallery-bold" title="No picture to show" message="Check your connection, then try again." />
+        </Screen>
+      );
+    }
+
+    const lesson = activePictureLesson;
+    const header = (extra) => <ScreenHeader title={lesson.title} subtitle={pageTitle} onBack={goBack} {...extra} />;
+    const startDescribing = tap(() => { setTransitionDirection("forward"); openPictureDescribePractice(); });
+
+    if (picturePhase === "vocab") {
+      const item = pictureVocab[pictureVocabIndex];
+      if (!item) {
+        return (
+          <Screen center header={header()} footer={<Button block onClick={startDescribing}>View picture</Button>}>
+            <StatusMessage icon="solar:gallery-bold" title="Ready to describe it?" message="There are no new words for today's picture." />
+          </Screen>
+        );
+      }
+      const isLast = pictureVocabIndex === pictureVocab.length - 1;
+      return (
+        <Screen
+          center
+          back={goingBack}
+          contentKey={`vocab-${pictureVocabIndex}`}
+          header={header({ subtitle: `Word ${pictureVocabIndex + 1} of ${pictureVocab.length}`, progress: ((pictureVocabIndex + 1) / pictureVocab.length) * 100 })}
+          footer={(
+            <CarouselActions
+              onPrevious={goBack}
+              onListen={tap(() => speakArabic(item.arabic_text || item.arabic))}
+              onNext={isLast ? startDescribing : tap(() => { setTransitionDirection("forward"); setPictureVocabIndex((index) => index + 1); })}
+              nextLabel={isLast ? "Describe it" : "Next"}
+            />
+          )}
+        >
+          <PhraseCard arabic={item.arabic_text || item.arabic} english={item.english_text || item.english} note={item.note} />
+        </Screen>
+      );
+    }
+
+    if (picturePhase === "picture") {
+      const analysis = ['Listening to your recording…', 'Reading your sentences…', 'Checking grammar…', 'Checking the words you used…', 'Preparing your feedback…', 'Almost ready…'];
+      const reminder = pictureVocab.length > 0 ? pictureVocab[analysisStep % pictureVocab.length] : null;
+      return (
+        <div className="ui-screen">
+          {header()}
+          <main className="ui-screen-main is-centered">
+            <div className="ui-screen-content">
+              <img src={lesson.image_url} alt="Today's picture to describe" className="picture-frame" />
+            </div>
+          </main>
+          <div className="ui-dock">
+            <div className="ui-dock-inner">
+              {pictureCheckingAnswer ? (
+                <div className="ui-stack text-center" role="status">
+                  <p className="font-bold">{analysis[Math.min(analysisStep, analysis.length - 1)]}</p>
+                  <ProgressBar value={Math.min(((analysisStep + 1) / analysis.length) * 100, 95)} label="Analysis progress" />
+                  {reminder && <div className="ui-callout text-center"><p>Did you say this one?</p><p dir="rtl" lang="ar" className="text-center">{reminder.arabic_text || reminder.arabic}</p><p>{reminder.english_text || reminder.english}</p></div>}
+                </div>
+              ) : (
+                <>
+                  {speechError && <p className="ui-error" role="alert">{speechError}</p>}
+                  {showPictureHint && renderPictureVocabHint()}
+                  <p className="ui-lead text-center" role="status">
+                    {pictureRecording ? `Recording… ${formatAudioTime(pictureRecordingTime)} of ${formatAudioTime(PICTURE_MAX_RECORD_SECONDS)}` : 'Describe everything you can see, in Arabic.'}
+                  </p>
+                  {pictureRecording && <ProgressBar value={(pictureRecordingTime / PICTURE_MAX_RECORD_SECONDS) * 100} label="Recording time" />}
+                  <div className="ui-dock-controls">
+                    {pictureVocab.length > 0 ? (
+                      <IconButton icon="solar:lightbulb-bolt-bold" label="Useful words" tone={showPictureHint ? 'primary' : undefined} className="is-large" aria-pressed={showPictureHint} onClick={tap(() => setShowPictureHint(!showPictureHint))} />
+                    ) : <span />}
+                    <MicButton recording={pictureRecording} onClick={tap(() => (pictureRecording ? stopPictureRecording() : startPictureRecording()))} />
+                  </div>
+                </>
+              )}
             </div>
           </div>
-
-          <button className="btn-celebration" onClick={() => { triggerHaptic(); backToSpeakingLessons(); }}>
-            Continue <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-          </button>
         </div>
       );
     }
 
-    return (
-      <div className={`app-shell ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-        <main className="app-main quiz-screen" style={{ marginTop: 0 }}>
-          <div className="quiz-content">
-            <div className="quiz-header-row">
-              <span
-                style={{ fontSize: '1.5rem', cursor: 'pointer', padding: '0.5rem' }}
-                onClick={() => { triggerHaptic(); backToSpeakingLessons(); }}
-              >
-                <MdArrowBackIosNew />
-              </span>
-              <div className="lesson-title-badge">{activeSpeakingLesson.title || "Speaking Practice"}</div>
-            </div>
+    const retry = {
+      silence: { icon: 'solar:microphone-3-bold', title: "We didn't hear anything", message: 'Check your microphone and speak clearly in Arabic.' },
+      not_arabic: { icon: 'solar:microphone-3-bold', title: 'Please speak in Arabic', message: 'It sounded like another language. Describe the picture again using the useful words.' },
+      too_short: { icon: 'solar:pen-bold', title: 'Say a little more', message: 'Aim for three or four sentences and mention the details you can see.' },
+    }[picturePhase];
+    if (retry) {
+      return (
+        <Screen center contentKey={picturePhase} header={header()} footer={<Button block onClick={tap(() => { setPictureTranscript(""); setPicturePhase("picture"); })}>Try again</Button>}>
+          <StatusMessage {...retry} />
+        </Screen>
+      );
+    }
 
-            <div className="quiz-progress-bar">
-              <div
-                className="quiz-progress-fill"
-                style={{ width: `${progressPercent}%` }}
-              />
-            </div>
-
-            {/* Speaking Item Card */}
-            <div className="quiz-question-container swipe-in">
-              {/* Mode-based prompt: Translate mode shows English, Repeat mode shows Arabic */}
-              {currentSpeakingModeType === 'speaking_translate' ? (
+    if (picturePhase === "feedback") {
+      const step = pictureFeedbackSteps[pictureFeedbackIndex];
+      const isFinished = !step;
+      const mustAnswer = step && ['correction_challenge', 'speak_challenge'].includes(step.type) && !challengeCompleted[pictureFeedbackIndex];
+      const rating = pictureScore && { excellent: ['Excellent', 'success'], good: ['Good', 'success'] }[pictureScore] || ['Fair', 'primary'];
+      return (
+        <Screen
+          contentKey={`feedback-${pictureFeedbackIndex}`}
+          header={header({ subtitle: 'Your feedback', progress: (pictureFeedbackIndex / Math.max(pictureFeedbackSteps.length, 1)) * 100 })}
+          footer={isFinished
+            ? <Button block onClick={tap(() => setPicturePhase("completed"))}>Done</Button>
+            : <Button block disabled={mustAnswer || challengeChecking || challengeRecording} onClick={tap(() => { setTransitionDirection("forward"); setPictureFeedbackIndex(pictureFeedbackIndex + 1); })}>Continue</Button>}
+        >
+          {isFinished ? (
+            <>
+              <StatusMessage icon="solar:cup-star-bold" arabic="أحسنت!" title={pictureScore ? `${rating[0]} work` : 'Good work'} message={pictureVocabStats ? `${vocabUsageLabel(pictureVocabStats.vocabUsed, pictureVocabStats.vocabTotal)}.` : 'You finished today’s feedback.'} />
+              <img src={lesson.image_url} alt="" className="picture-frame is-compact" />
+            </>
+          ) : (
+            <>
+              {pictureFeedbackIndex === 0 && (
                 <>
-                  <p style={{ fontSize: '0.9rem', color: 'var(--text-light)', marginBottom: '0.5rem' }}>
-                    Translate to Arabic:
-                  </p>
-                  <h2 className="quiz-question" style={{ fontSize: '1.6rem', lineHeight: 1.6 }}>
-                    {currentItem.english_text}
-                  </h2>
+                  <img src={lesson.image_url} alt="" className="picture-frame is-compact" />
+                  {pictureScore && <Badge tone={rating[1]} icon="solar:star-bold">{rating[0]}</Badge>}
+                  {pictureTranscript && <div className="ui-callout"><strong>What you said</strong><p dir="rtl" lang="ar">{pictureTranscript}</p></div>}
                 </>
-              ) : (
-                <div style={{ padding: '0 20px', textAlign: 'center' }}>
-                  <p style={{ fontSize: '0.9rem', color: 'var(--text-light)', marginBottom: '1.5rem' }}>
-                    Speak this phrase:
-                  </p>
-                  <h2 className="quiz-question" dir="rtl" style={{ fontSize: '2rem', lineHeight: 1.8, marginBottom: '1.5rem', fontWeight: 800 }}>
-                    {currentItem.arabic_text}
-                  </h2>
-                  <p style={{ fontSize: '1.1rem', color: 'var(--text-primary)', marginBottom: '1rem', fontWeight: 600 }}>
-                    {currentItem.english_text}
-                  </p>
-                </div>
               )}
+              <div className="ui-card ui-stack">{renderFeedbackStep(step, pictureFeedbackIndex)}</div>
+            </>
+          )}
+        </Screen>
+      );
+    }
 
-              {speechError && (
-                <p style={{ color: 'red', marginTop: '1rem', textAlign: 'center' }}>
-                  {speechError}
-                </p>
-              )}
+    if (picturePhase === "completed") {
+      return (
+        <Screen center contentKey="completed" header={<ScreenHeader title={pageTitle} onBack={goBack} close />} footer={<Button block onClick={goBack}>Back to home</Button>}>
+          <StatusMessage celebrate arabic="أحسنت!" title="Picture complete" message="Come back tomorrow for a new one." />
+        </Screen>
+      );
+    }
 
-              {/* Feedback */}
-              {speechFeedback && (
-                <div style={{
-                  marginTop: '1.5rem',
-                  padding: '16px 24px',
-                  borderRadius: 12,
-                  textAlign: 'center',
-                  background: 'var(--card)',
-                  border: `1px solid ${speechFeedback.includes('Good') ? 'rgba(34, 197, 94, 0.5)'
-                    : speechFeedback.includes('Almost') ? 'rgba(251, 191, 36, 0.5)'
-                      : 'rgba(239, 68, 68, 0.5)'
-                    }`,
-                  boxShadow: 'var(--shadow-soft)'
-                }}>
-                  <div style={{
-                    fontSize: '1.5rem',
-                    fontWeight: 700,
-                    color: speechFeedback.includes('Good') ? '#22c55e'
-                      : speechFeedback.includes('Almost') ? '#fbbf24'
-                        : '#ef4444'
-                  }}>
-                    {speechFeedback}
-                  </div>
+    return (
+      <Screen back={goingBack} contentKey="intro" header={header()} footer={<Button block onClick={tap(() => { setTransitionDirection("forward"); setPictureVocabIndex(0); setPicturePhase("vocab"); })}>Learn the words</Button>}>
+        <img src={lesson.image_url} alt="Today's picture" className="picture-frame" />
+        <div className="text-center">
+          {lesson.title_ar && <p className="ui-arabic text-2xl font-semibold" dir="rtl" lang="ar">{lesson.title_ar}</p>}
+          <p className="ui-lead">Look closely. First you will learn some useful words, then describe everything you can see.</p>
+        </div>
+      </Screen>
+    );
+  }
 
-                  {/* Show "You said" format for both modes */}
-                  <div style={{ marginTop: 16, textAlign: 'left' }}>
-                    {spokenText && (
-                      <div style={{
-                        marginBottom: 12,
-                        padding: '10px 14px',
-                        borderRadius: 10,
-                        background: 'rgba(255,255,255,0.03)'
-                      }}>
-                        <span style={{
-                          fontSize: '0.75rem',
-                          color: 'var(--text-light)',
-                          textTransform: 'uppercase',
-                          letterSpacing: '0.05em',
-                          display: 'block',
-                          marginBottom: '8px',
-                          fontFamily: 'var(--font-sans)',
-                          textAlign: 'left'
-                        }}>
-                          You said:
-                        </span>
-                        <div dir="rtl" style={{
-                          fontSize: '1.2rem',
-                          color: 'var(--text-primary)',
-                          lineHeight: 1.5,
-                          textAlign: 'right'
-                        }}>
-                          {spokenText}
-                        </div>
-                      </div>
-                    )}
-                    {currentSpeakingModeType === 'speaking_translate' && (
-                      <div style={{
-                        padding: '10px 14px',
-                        borderRadius: 10,
-                        background: 'rgba(139, 92, 246, 0.08)',
-                        border: '1px solid rgba(139, 92, 246, 0.2)'
-                      }}>
-                        <span style={{
-                          fontSize: '0.75rem',
-                          color: 'var(--text-light)',
-                          textTransform: 'uppercase',
-                          letterSpacing: '0.05em',
-                          display: 'block',
-                          marginBottom: '8px',
-                          textAlign: 'left'
-                        }}>
-                          Expected:
-                        </span>
-                        <div dir="rtl" style={{
-                          fontSize: '1.2rem',
-                          fontWeight: 600,
-                          color: 'var(--purple)',
-                          lineHeight: 1.5,
-                          textAlign: 'right'
-                        }}>
-                          {currentItem.arabic_text}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-              {/* AI Feedback Card for Speaking Practice */}
-              {loadingAiFeedback && (
-                <div className="ai-feedback-card ai-feedback-loading" style={{ marginTop: '1rem' }}>
-                  <div className="ai-feedback-header">
-                    <span>AI is analyzing your answer...</span>
-                  </div>
-                  <Leapfrog size="24" speed="2.5" color="#f59e0b" />
-                </div>
-              )}
-              {aiFeedback && !loadingAiFeedback && (
-                <div className="ai-feedback-card" style={{ marginTop: '1rem' }}>
-                  <div className="ai-feedback-header">
-                    <span className="ai-feedback-label">AI Tutor Feedback</span>
-                  </div>
-                  {aiFeedback.feedback && (
-                    <p className="ai-feedback-text">{aiFeedback.feedback}</p>
-                  )}
-                  {aiFeedback.corrections?.length > 0 && (
-                    <div className="ai-feedback-corrections">
-                      {aiFeedback.corrections.map((c, i) => (
-                        <div key={i} className="ai-correction-item">
-                          <div className="ai-correction-row">
-                            <span className="ai-correction-label">You said:</span>
-                            <span className="ai-correction-arabic">{c.said}</span>
-                          </div>
-                          <div className="ai-correction-row">
-                            <span className="ai-correction-label better-label">Better:</span>
-                            <span className="ai-correction-arabic">{c.better}</span>
-                          </div>
-                          {c.explanation && (
-                            <p className="ai-correction-explanation">{c.explanation}</p>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {aiFeedback.encouragement && (
-                    <p className="ai-feedback-encouragement">{aiFeedback.encouragement}</p>
-                  )}
-                </div>
-              )}
+  // ---------- QUIZ ----------
 
-              {/* Pad Bottom Space */}
-              <div style={{ height: '140px' }} />
-
-              {/* Fixed Bottom UI */}
-              <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, padding: '1rem', paddingBottom: 'calc(env(safe-area-inset-bottom, 24px) + 1rem)', background: 'var(--card)', borderTop: '1px solid var(--border)', zIndex: 10 }}>
-                {isCheckingAnswer ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '56px' }}>
-                    <div className="checking-answer-pulse" style={{ marginBottom: '8px' }}></div>
-                    <p className="checking-answer-text" style={{ margin: 0 }}>Checking<span className="checking-dots"></span></p>
-                  </div>
-                ) : isRecording ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-                    <div onClick={() => { triggerHaptic(); stopRecording(); }} style={{ cursor: 'pointer' }}>
-                      <DotLottieReact src="/animations/Audio wave micro interaction.json" loop autoplay style={{ width: '80px', height: '80px', margin: '-10px' }} />
-                    </div>
-                    <p style={{ color: 'var(--red)', fontWeight: 600, fontSize: '0.9rem', margin: 0 }}>Tap to stop</p>
-                  </div>
-                ) : speakingItemCorrect ? (
-                  <button
-                    className="btn-primary"
-                    style={{ width: '100%', padding: '1rem', height: '56px', fontSize: '1.1rem' }}
-                    onClick={() => {
-                      triggerHaptic();
-                      if (isLastItem) {
-                        setSpeakingLessonComplete(true);
-                        playCelebrationSound();
-                        saveSpeakingLessonProgress(activeSpeakingLesson.id);
-                      } else {
-                        setCurrentSpeakingItemIndex(i => i + 1);
-                        setSpeakingItemCorrect(false);
-                        setSpeechFeedback(null);
-                        setSpokenText("");
-                        setAiFeedback(null);
-                      }
-                    }}
-                  >
-                    {isLastItem ? "Finish" : "Continue"}
-                  </button>
-                ) : speechFeedback ? (
-                  <div style={{ display: 'flex', gap: '1rem' }}>
-                    <button
-                      className="btn-outline"
-                      style={{ flex: 1, padding: '1rem', height: '56px', fontSize: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                      onClick={() => { triggerHaptic(); setSpeechFeedback(null); setSpokenText(""); setAiFeedback(null); }}
-                    >
-                      Retry
-                    </button>
-                    <button
-                      className="btn-primary"
-                      style={{ flex: 1, padding: '1rem', height: '56px', fontSize: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                      onClick={() => {
-                        triggerHaptic();
-                        if (isLastItem) {
-                          setSpeakingLessonComplete(true);
-                          playCelebrationSound();
-                          saveSpeakingLessonProgress(activeSpeakingLesson.id);
-                        } else {
-                          setCurrentSpeakingItemIndex(i => i + 1);
-                          setSpeakingItemCorrect(false);
-                          setSpeechFeedback(null);
-                          setSpokenText("");
-                          setAiFeedback(null);
-                        }
-                      }}
-                    >
-                      Skip
-                    </button>
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', gap: '1rem' }}>
-                    <button
-                      className="btn-outline"
-                      style={{ flex: 1, padding: '1rem', height: '56px', fontSize: '1.2rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
-                      onClick={() => { triggerHaptic(); /* Logic for hearing audio later */ }}
-                    >
-                      <Icon icon="solar:volume-loud-bold" /> Hear
-                    </button>
-                    <button
-                      className="btn-primary"
-                      style={{ flex: 1, padding: '1rem', height: '56px', fontSize: '1.2rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
-                      onClick={() => { triggerHaptic(); setSpeechFeedback(null); setSpeakingItemCorrect(false); setAiFeedback(null); startRecording(); }}
-                    >
-                      <Icon icon="solar:microphone-3-bold" /> Record
-                    </button>
-                  </div>
-                )}
-              </div>
+  function renderQuiz() {
+    if (quizFinished && hearts > 0) {
+      return (
+        <Screen center contentKey="passed" footer={<Button block onClick={goBack}>Continue learning</Button>}>
+          <audio autoPlay src="/Quiz pass123.mp3" />
+          <StatusMessage celebrate arabic="أحسنت!" title="Lesson complete" message={`You finished ${activeLesson.title}.`}>
+            <div className="ui-stat-row">
+              <div><strong>{questions.length}</strong><small>{questions.length === 1 ? 'Question' : 'Questions'}</small></div>
+              <div><strong>{hearts}/5</strong><small>Hearts left</small></div>
             </div>
+          </StatusMessage>
+        </Screen>
+      );
+    }
+    if (quizFinished) {
+      return (
+        <Screen
+          center
+          contentKey="failed"
+          header={<ScreenHeader title="Quiz" onBack={goBack} close />}
+          footer={<div className="ui-stack">
+            <Button block onClick={tap(startQuiz)}>Try again</Button>
+            <Button variant="secondary" block onClick={goBack}>Leave lesson</Button>
+          </div>}
+        >
+          <StatusMessage icon="solar:heart-broken-bold" tone="secondary" title="Out of hearts" message="Review the lesson if you need to, then have another go." />
+        </Screen>
+      );
+    }
+
+    const question = questions[currentQuestionIndex];
+    if (!question) return <Screen center header={<ScreenHeader title="Quiz" onBack={goBack} close />}><Loading label="Loading quiz…" /></Screen>;
+    const isCorrect = answerResult === 'correct';
+    const isLast = currentQuestionIndex === questions.length - 1;
+    return (
+      <Screen
+        center
+        contentKey={question.id}
+        header={(
+          <ScreenHeader
+            title={`Question ${currentQuestionIndex + 1} of ${questions.length}`}
+            onBack={goBack}
+            close
+            progress={((currentQuestionIndex + (hasAnswered ? 1 : 0)) / questions.length) * 100}
+            trailing={<span className="ui-hearts" aria-label={`${hearts} hearts left`}><Icon icon="solar:heart-bold" />{hearts}</span>}
+          />
+        )}
+        footer={(
+          <div className="ui-stack">
+            {hasAnswered && (
+              <p className={`quiz-feedback ${isCorrect ? '' : 'is-wrong'}`} role="status">
+                <Icon icon={isCorrect ? 'solar:check-circle-bold' : 'solar:close-circle-bold'} />
+                {isCorrect ? 'Correct, well done' : 'Not quite. The right answer is highlighted.'}
+              </p>
+            )}
+            {hasAnswered
+              ? <Button block onClick={tap(goToNextQuestion)}>{isLast ? 'Finish quiz' : 'Next question'}</Button>
+              : <Button block disabled={selectedOptionId === null} onClick={handleConfirmAnswer}>Check answer</Button>}
           </div>
-        </main>
-      </div>
+        )}
+      >
+        <h2 className="quiz-question" dir="auto">{question.prompt_text}</h2>
+        <div className="quiz-choices">
+          {question.options.map((option, index) => {
+            const isSelected = selectedOptionId === option.id;
+            const state = !hasAnswered ? (isSelected ? 'is-selected' : '')
+              : option.is_correct ? 'is-correct' : isSelected ? 'is-wrong' : '';
+            return (
+              <button key={option.id} type="button" className={`quiz-choice ${state}`} aria-pressed={isSelected} disabled={hasAnswered} onClick={() => handleOptionClick(option)}>
+                <IconTile size="sm" icon={state === 'is-correct' ? 'solar:check-circle-bold' : state === 'is-wrong' ? 'solar:close-circle-bold' : undefined}>{String.fromCharCode(65 + index)}</IconTile>
+                <span className={/[\u0600-\u06FF]/.test(option.text) ? 'is-arabic' : undefined}>{option.text}</span>
+              </button>
+            );
+          })}
+        </div>
+      </Screen>
     );
   }
 
-  // ---------- SPEAKING LESSON LOADING SCREEN ----------
-  // Show loading when a speaking lesson is selected but items haven't loaded yet
-  if (activeSpeakingLesson && speakingLessonItems.length === 0) {
-    return (
-      <div className="explorer-shell">
-        <div className="texture-overlay" />
-        <main className="explorer-main" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '100vh' }}>
-          <div className="explorer-loading">
-            <Leapfrog size="50" speed="2.5" color="var(--secondary)" />
-            <p>Loading lesson...</p>
+  // ---------- BOOK LESSON ----------
+
+  function renderLesson() {
+    const next = tap(() => goToLessonStep(1));
+    const stepIndex = Math.max(0, lessonSteps.indexOf(lessonPhase));
+    const header = (extra) => (
+      <ScreenHeader title={activeLesson.title} onBack={goBack} close={lessonPhase === "lesson"} progress={(stepIndex / lessonSteps.length) * 100} {...extra} />
+    );
+    const shared = { back: goingBack, contentKey: lessonPhase, header: header() };
+
+    const intro = {
+      intro_grammar: { image: '/images/explanation-icon.webp', title: 'The story explained', text: "Let's look at the story in more detail." },
+      intro_vocab: { image: '/images/vocab-book.webp', title: 'New words', text: "Let's go over the words you have just met." },
+      intro_drills: { image: '/images/sentence-practice.webp', title: 'Words in sentences', text: 'See how the new words are used.' },
+    }[lessonPhase];
+    if (intro) {
+      return (
+        <Screen {...shared} center footer={<Button block onClick={next}>Continue</Button>}>
+          <img src={intro.image} alt="" className="lesson-illustration" />
+          <div className="lesson-intro"><h2>{intro.title}</h2><p className="ui-lead">{intro.text}</p></div>
+        </Screen>
+      );
+    }
+
+    const carousel = {
+      grammar: [grammarNotes, grammarIndex, setGrammarIndex],
+      vocab: [vocabItems, vocabIndex, setVocabIndex],
+      explain: [explanations, explanationIndex, setExplanationIndex],
+    }[lessonPhase];
+    if (carousel) {
+      const [items, index, setIndex] = carousel;
+      const item = items[index];
+      const arabic = item && (item.content_ar || item.arabic || item.arabic_sentence);
+      return (
+        <Screen
+          {...shared}
+          center
+          contentKey={`${lessonPhase}-${index}`}
+          header={header({ subtitle: `${index + 1} of ${items.length}` })}
+          footer={(
+            <CarouselActions
+              onPrevious={goBack}
+              onListen={arabic ? tap(() => speakArabic(arabic)) : null}
+              onNext={index < items.length - 1 ? tap(() => { setTransitionDirection("forward"); setIndex(index + 1); }) : next}
+              nextLabel={index < items.length - 1 ? 'Next' : 'Continue'}
+            />
+          )}
+        >
+          {item && lessonPhase === "grammar" ? (
+            <div className="ui-card ui-stack">
+              <h2 className="text-xl font-bold" dir="auto">{item.title}</h2>
+              <p className="!text-base whitespace-pre-line !text-foreground">{item.content_en}</p>
+              {item.content_ar && <div className="ui-callout is-primary"><p dir="rtl" lang="ar" className="whitespace-pre-line">{item.content_ar}</p></div>}
+            </div>
+          ) : item && (
+            <PhraseCard size={lessonPhase === "explain" ? 'md' : undefined} arabic={arabic} english={item.english || item.english_sentence} note={item.note} />
+          )}
+        </Screen>
+      );
+    }
+
+    if (lessonPhase === "speaking") {
+      const prompt = speakingExercises[0]?.prompt_ar;
+      return (
+        <Screen {...shared} center footer={<Button block variant={speechFeedback ? 'primary' : 'secondary'} disabled={isCheckingAnswer} onClick={next}>{speechFeedback ? 'Continue' : 'Skip'}</Button>}>
+          <p className="ui-eyebrow text-center">Say this out loud</p>
+          <PhraseCard arabic={prompt} />
+          <div className="ui-recorder">
+            <MicButton recording={isRecording} loading={isCheckingAnswer} onClick={tap(() => (isRecording ? stopRecording() : startRecording()))} />
+            <p role="status">{isCheckingAnswer ? 'Checking your answer…' : isRecording ? 'Recording… tap to stop' : speechFeedback ? 'Tap to try again' : 'Tap to record'}</p>
+            {!isRecording && !isCheckingAnswer && <Button variant="tint" size="sm" icon="solar:volume-loud-bold" onClick={tap(() => speakArabic(prompt))}>Listen first</Button>}
           </div>
-        </main>
-      </div>
+          {speechError && <p className="ui-error" role="alert">{speechError}</p>}
+          {renderSpeechFeedback()}
+        </Screen>
+      );
+    }
+
+    const lessonAudio = activeLesson.audio_url && (
+      <audio
+        ref={audioRef}
+        src={activeLesson.audio_url}
+        preload="auto"
+        onError={(event) => console.error('Lesson audio failed to load:', event.target.error?.code)}
+        onTimeUpdate={(event) => {
+          const element = event.target;
+          // Story paragraphs share one recording, so stop at the end of the chosen one.
+          if (playingParagraphId && playingParagraphEnd != null && element.currentTime >= playingParagraphEnd) {
+            element.pause();
+            setAudioPlaying(false);
+            setPlayingParagraphId(null);
+            setPlayingParagraphEnd(null);
+            return;
+          }
+          if (activeLesson.lesson_format !== "blocks" && element.duration > 0) {
+            setAudioProgress((element.currentTime / element.duration) * 100);
+          }
+        }}
+        onEnded={() => {
+          setDialogueFinished(true);
+          setAudioPlaying(false);
+          setAudioCompleted(true);
+          setAudioProgress(100);
+          setDialogueAudioStarted(false);
+          setIsDialogueSlow(false);
+          setShowDialogueReview(true);
+          setPlayingParagraphId(null);
+          setPlayingParagraphEnd(null);
+        }}
+      />
+    );
+    const toggleAudio = () => {
+      if (audioPlaying) return handlePauseDialogue();
+      if (dialogueAudioStarted && !audioCompleted) return handleResumeDialogue();
+      handleStartLessonAudio();
+    };
+
+    if (lessonPhase === "relisten") {
+      return (
+        <Screen {...shared} center footer={<Button block variant={audioCompleted ? 'primary' : 'secondary'} onClick={next}>{audioCompleted ? 'Continue to quiz' : 'Skip to quiz'}</Button>}>
+          {lessonAudio}
+          <div className="lesson-intro"><h2>Listen once more</h2><p className="ui-lead">This time without the text. Trust your ears.</p></div>
+          <div className="relisten-play">
+            <svg className="progress-ring" viewBox="0 0 100 100" aria-hidden="true">
+              <circle cx="50" cy="50" r="46" />
+              <circle cx="50" cy="50" r="46" pathLength="100" strokeDasharray={`${audioProgress} 100`} opacity={audioProgress > 0 ? 1 : 0} />
+            </svg>
+            <button type="button" onClick={toggleAudio} aria-label={audioPlaying ? 'Pause' : 'Play'}>
+              <Icon icon={audioPlaying ? 'solar:pause-bold' : audioCompleted ? 'solar:restart-bold' : 'solar:play-bold'} />
+            </button>
+          </div>
+        </Screen>
+      );
+    }
+
+    if (lessonPhase === "pre_quiz") {
+      const ready = questions.length > 0;
+      return (
+        <Screen {...shared} center footer={ready
+          ? <Button block onClick={tap(startQuiz)}>Start quiz</Button>
+          : <Button block loading={loadingQuestions} onClick={() => { lessonContentCache.current.delete(activeLesson.id); openLesson(activeLesson); }}>Reload lesson</Button>}
+        >
+          {ready
+            ? <StatusMessage icon="solar:question-circle-bold" arabic="مُستَعِد؟" title="Ready for the quiz?" message={`${questions.length} ${questions.length === 1 ? 'question' : 'questions'}, five hearts. Pass it to complete the lesson.`} />
+            : <StatusMessage icon="solar:danger-triangle-bold" title="The quiz didn't load" message="Check your connection and reload the lesson." />}
+        </Screen>
+      );
+    }
+
+    // The story itself
+    const isBlocks = activeLesson.lesson_format === "blocks";
+    const byOrder = (a, b) => (a.order_index ?? 0) - (b.order_index ?? 0);
+    const paragraphs = lessonBlocks.filter((block) => block.block_type === "paragraph").sort(byOrder);
+    const dialogue = lessonBlocks.filter((block) => block.block_type === "dialogue").sort(byOrder);
+    const isLoading = loadingQuestions || loadingBlocks;
+    const isEmpty = isBlocks && !isLoading && paragraphs.length === 0 && dialogue.length === 0;
+    const showsPlayer = !isLoading && !isEmpty && activeLesson.audio_url && paragraphs.length === 0;
+    const canContinue = !isLoading && !isEmpty && (paragraphs.length > 0
+      ? !activeLesson.audio_url || clickedParagraphs.has(paragraphs[paragraphs.length - 1].id) || audioCompleted
+      : !activeLesson.audio_url || audioCompleted);
+    const hasTranslations = [...paragraphs, ...dialogue].some((block) => block.text_en);
+    const showTranslations = paragraphs.length > 0 ? showParagraphTranslations : showDialogueTranslations;
+    const setShowTranslations = paragraphs.length > 0 ? setShowParagraphTranslations : setShowDialogueTranslations;
+    const visibleLines = !activeLesson.audio_url || showDialogueReview ? dialogue : dialogue.slice(0, revealedCount);
+
+    return (
+      <Screen
+        {...shared}
+        footer={isEmpty
+          ? <Button block onClick={() => { lessonContentCache.current.delete(activeLesson.id); openLesson(activeLesson); }}>Reload lesson</Button>
+          : showsPlayer && !audioCompleted
+            ? <Button block icon={audioPlaying ? 'solar:pause-bold' : 'solar:play-bold'} onClick={toggleAudio}>{audioPlaying ? 'Pause' : dialogueAudioStarted ? 'Resume' : 'Play the story'}</Button>
+            : <Button block disabled={!canContinue} loading={isLoading} onClick={next}>Continue</Button>}
+      >
+        {lessonAudio}
+        <div className="lesson-intro">
+          <h2 dir="auto">{activeLesson.title}</h2>
+          {activeLesson.description && <p className="ui-lead" dir="auto">{activeLesson.description}</p>}
+        </div>
+
+        {isLoading ? <Loading label="Loading your lesson…" /> : isEmpty ? (
+          <StatusMessage icon="solar:danger-triangle-bold" title="This lesson didn't load" message="Check your connection and try again." />
+        ) : (
+          <>
+            <div className="lesson-controls">
+              {hasTranslations && (
+                <Button variant="secondary" size="sm" icon="solar:document-text-bold" aria-pressed={showTranslations} onClick={tap(() => setShowTranslations((shown) => !shown))}>Translation</Button>
+              )}
+              {showsPlayer && dialogueAudioStarted && !audioCompleted && (
+                <Button variant="secondary" size="sm" aria-pressed={isDialogueSlow} onClick={toggleDialogueSpeed}>Slow 0.8×</Button>
+              )}
+              {showsPlayer && audioCompleted && (
+                <Button variant="secondary" size="sm" icon="solar:restart-bold" onClick={handleStartLessonAudio}>Play again</Button>
+              )}
+            </div>
+
+            {paragraphs.length > 0 && activeLesson.audio_url && <p className="ui-lead text-center">Tap each paragraph to hear it. Tap again while it plays to slow it down.</p>}
+            {paragraphs.map((block) => {
+              const isPlaying = playingParagraphId === block.id && audioPlaying;
+              return (
+                <button
+                  key={block.id}
+                  type="button"
+                  className={`story-paragraph ${isPlaying ? 'is-playing' : clickedParagraphs.has(block.id) ? 'is-heard' : ''}`}
+                  onClick={() => {
+                    setClickedParagraphs((previous) => new Set([...previous, block.id]));
+                    handleParagraphClick(block);
+                  }}
+                >
+                  <IconTile size="sm" tone={isPlaying ? 'primary' : clickedParagraphs.has(block.id) ? 'success' : 'primary'} icon={isPlaying ? 'solar:volume-loud-bold' : clickedParagraphs.has(block.id) ? 'solar:check-circle-bold' : 'solar:play-bold'} />
+                  <span>
+                    <span dir="rtl" lang="ar">{block.text_ar}</span>
+                    {showParagraphTranslations && block.text_en && <em>{block.text_en}</em>}
+                    {isPlaying && <em>{isSlowSpeed ? 'Playing slowly' : 'Playing'}</em>}
+                  </span>
+                </button>
+              );
+            })}
+
+            {dialogue.length > 0 && (visibleLines.length > 0 ? (
+              <div className="dialogue-lines">
+                {visibleLines.map((line) => <DialogueLine key={line.id} line={line} showTranslation={showDialogueTranslations} follow={audioPlaying} />)}
+              </div>
+            ) : (
+              <StatusMessage icon="solar:volume-loud-bold" title="Listen to the story" message="Each line appears as it is spoken." />
+            ))}
+
+            {!isBlocks && activeLesson.transcript_ar && <div className="ui-card"><p dir="rtl" lang="ar" className="post-answer whitespace-pre-line">{activeLesson.transcript_ar}</p></div>}
+            {activeLesson.notes && <div className="ui-callout"><strong>Notes</strong><p className="whitespace-pre-line">{activeLesson.notes}</p></div>}
+          </>
+        )}
+      </Screen>
     );
   }
 
-  // ---------- SCENARIO CHAT SCREEN ----------
+  // ---------- DIALOGS (shown above whichever screen is open) ----------
 
-  if (scenarioPhase) {
+  function renderOverlays() {
     return (
-      <div className="scenario-enter">
+      <>
+        {transitioning && !activeLesson && (
+          <div className="transition-overlay"><div className="transition-card"><Leapfrog size="40" speed="2.5" color="var(--primary)" /></div></div>
+        )}
+
+        {showReportProblem && (
+          <Dialog
+            title="Report a problem"
+            message="Tell us what went wrong and we'll look into it."
+            icon="solar:bug-bold"
+            onClose={goBack}
+            actions={<>
+              <Button variant="secondary" disabled={reportProblemSubmitting} onClick={goBack}>Cancel</Button>
+              <Button loading={reportProblemSubmitting} disabled={!reportProblemText.trim()} onClick={tap(submitReportProblem)}>Send</Button>
+            </>}
+          >
+            <div className="mt-4">
+              <textarea className="ui-field" aria-label="Describe the problem" placeholder="What happened?" rows={5} maxLength={4000} value={reportProblemText} disabled={reportProblemSubmitting} onChange={(e) => setReportProblemText(e.target.value)} />
+              {reportProblemText.length > 3500 && <p className="ui-field-count">{reportProblemText.length}/4000</p>}
+            </div>
+          </Dialog>
+        )}
+
+        {showSignOutConfirm && (
+          <Dialog
+            title="Sign out?"
+            message="Your progress is saved. You can sign back in at any time."
+            icon="solar:logout-3-bold"
+            tone="danger"
+            onClose={goBack}
+            actions={<>
+              <Button variant="secondary" onClick={goBack}>Cancel</Button>
+              <Button variant="danger" onClick={() => { setShowSignOutConfirm(false); handleSignOut(); }}>Sign out</Button>
+            </>}
+          />
+        )}
+
+        {showProfileSetup && (
+          <Dialog
+            title={userProfile?.avatar_url ? 'Edit profile' : 'Set up your profile'}
+            message="Other learners see this in Community."
+            dismissible={!!userProfile}
+            onClose={goBack}
+            actions={<>
+              {userProfile && <Button variant="secondary" onClick={goBack}>Cancel</Button>}
+              <Button disabled={!profileSetupName.trim()} onClick={tap(saveUserProfile)}>Save</Button>
+            </>}
+          >
+            <div className="avatar-options" role="group" aria-label="Avatar">
+              {AVATAR_OPTIONS.map((emoji) => (
+                <button key={emoji} type="button" aria-label={`Avatar ${emoji}`} aria-pressed={(profileSetupAvatar || '😊') === emoji} onClick={tap(() => setProfileSetupAvatar(emoji))}>{emoji}</button>
+              ))}
+            </div>
+            <input type="text" className="ui-field" aria-label="Display name" placeholder="Display name" value={profileSetupName} maxLength={20} onChange={(e) => setProfileSetupName(e.target.value)} />
+          </Dialog>
+        )}
+
+        {showReportModal && (
+          <Dialog
+            title="Report this content"
+            message="Tell us why it isn't appropriate."
+            icon="solar:flag-linear"
+            tone="danger"
+            onClose={goBack}
+            actions={<>
+              <Button variant="secondary" onClick={goBack}>Cancel</Button>
+              <Button variant="danger" disabled={!reportReason.trim()} onClick={tap(submitReport)}>Report</Button>
+            </>}
+          >
+            <textarea className="ui-field mt-4" aria-label="Reason" rows={3} placeholder="What is the issue?" value={reportReason} onChange={(e) => setReportReason(e.target.value)} />
+          </Dialog>
+        )}
+
+        {confirmModal && (
+          <Dialog
+            title={confirmModal.title}
+            message={confirmModal.message}
+            icon={confirmModal.variant === 'warning' ? 'solar:danger-triangle-bold' : 'solar:trash-bin-trash-bold'}
+            tone={confirmModal.variant === 'warning' ? 'primary' : 'danger'}
+            onClose={goBack}
+            actions={<>
+              <Button variant="secondary" onClick={goBack}>{confirmModal.cancelLabel || 'Cancel'}</Button>
+              <Button variant="danger" onClick={tap(() => { setConfirmModal(null); confirmModal.onConfirm(); })}>{confirmModal.confirmLabel || 'Delete'}</Button>
+            </>}
+          />
+        )}
+
+        {limitModal && (
+          <Dialog
+            title={limitModal.title || 'Daily limit reached'}
+            message={limitModal.message}
+            icon="solar:clock-circle-bold"
+            onClose={goBack}
+            actions={<Button onClick={goBack}>Got it</Button>}
+          />
+        )}
+
+        {showExitSheet && (
+          <Dialog
+            title="Leave the app?"
+            message="Your saved progress will be here when you come back."
+            icon="solar:logout-3-bold"
+            onClose={goBack}
+            actions={<>
+              <Button variant="secondary" onClick={goBack}>Stay</Button>
+              <Button variant="danger" onClick={tap(() => { setShowExitSheet(false); CapacitorApp.exitApp(); })}>Exit</Button>
+            </>}
+          />
+        )}
+
+        {infoToast && (
+          <div className="ui-toast" role="status"><Icon icon={infoToast.icon} aria-hidden="true" />{infoToast.message}</div>
+        )}
+      </>
+    );
+  }
+
+  // ---------- CURRENT SCREEN ----------
+
+  function renderScreen() {
+    if (forceUpdate) {
+      return (
+        <Screen center footer={<Button block onClick={() => window.open(forceUpdate.update_url || ANDROID_DOWNLOAD_URL, '_system')}>Update now</Button>}>
+          <StatusMessage title="Time to update" message="A new version of the app is ready. Update to keep learning.">
+            <img src="/clemency-icon.png" alt="" width="140" height="140" className="object-contain mt-4 brightness-150" />
+          </StatusMessage>
+        </Screen>
+      );
+    }
+
+    if (showSplash) return <SplashScreen />;
+
+    if (isPasswordRecovery || !user) {
+      const mode = isPasswordRecovery ? 'recovery' : authForgotMode ? 'forgot' : authMode;
+      return (
+        <AuthScreen key={mode} mode={mode}
+          email={authEmail} setEmail={setAuthEmail}
+          password={isPasswordRecovery ? newPassword : authPassword}
+          setPassword={isPasswordRecovery ? setNewPassword : setAuthPassword}
+          confirmPassword={newPasswordConfirm} setConfirmPassword={setNewPasswordConfirm}
+          showPassword={showPassword} setShowPassword={setShowPassword}
+          error={authError}
+          success={isPasswordRecovery && recoverySuccess ? 'Password updated. Returning to your lessons…' : resetSent ? 'Reset link sent! Check your email.' : ''}
+          onSubmit={isPasswordRecovery ? handleSetNewPassword : authForgotMode ? handleForgotPassword : authMode === 'signin' ? handleSignIn : handleSignUp}
+          onModeChange={nextMode => {
+            triggerHaptic();
+            setAuthForgotMode(nextMode === 'forgot');
+            if (nextMode !== 'forgot') setAuthMode(nextMode);
+            setAuthError('');
+            setResetSent(false);
+            setShowPassword(false);
+          }}
+        />
+      );
+    }
+
+    if (activeLesson?.lesson_format === 'prebook') {
+      return (
+        <PreBookLesson
+          items={prebookItems}
+          loading={loadingPrebookItems || loadingQuestions}
+          error={prebookLoadError}
+          backRef={childBackRef}
+          onComplete={() => { saveLessonProgress(3); backToLessons(); }}
+          onExit={backToLessons}
+          onRequestExit={() => confirmLeave({ title: 'Leave this lesson?', message: "Your progress in this lesson won't be saved.", onLeave: backToLessons })}
+        />
+      );
+    }
+    if (activeLesson) return quizActive ? renderQuiz() : renderLesson();
+    if (activeSpeakingLesson) return renderSpeakingLesson();
+    if (scenarioPhase) {
+      return (
         <ScenarioChat
           scenarioData={scenarioData}
           user={user}
           markScenarioCompletedForToday={markScenarioCompletedForToday}
-          onComplete={() => {
-            triggerHeavyHaptic();
-          }}
-          onExit={() => setScenarioPhase(false)}
+          onComplete={() => { triggerHeavyHaptic(); }}
+          onExit={() => { setTransitionDirection("back"); setScenarioPhase(false); }}
+          backRef={childBackRef}
           supabase={supabase}
           triggerHaptic={triggerHaptic}
           triggerHeavyHaptic={triggerHeavyHaptic}
         />
-      </div>
-    );
+      );
+    }
+    if (practiceMode === "wotd") return renderWordOfTheDay();
+    if (practiceMode === "picture-describe") return renderPictureOfTheDay();
+    if (practiceMode === "speaking") return renderSpeakingModes();
+    return renderDashboard();
   }
-
-
-  // ---------- WORD OF THE DAY SCREEN ----------
-
-  if (practiceMode === "wotd") {
-    // Loading state
-    if (loadingWotd) {
-      return (
-        <div className="h-[100dvh] overflow-hidden bg-background text-foreground font-sans flex items-center justify-center">
-          <div className="flex flex-col items-center gap-4">
-            <Leapfrog size="50" speed="2.5" color="var(--primary)" />
-            <p className="text-muted-foreground text-sm font-medium">Loading today's word...</p>
-          </div>
-        </div>
-      );
-    }
-
-    // No word found
-    if (!currentWotd) {
-      return (
-        <div className="h-[100dvh] overflow-hidden bg-background text-foreground font-sans flex flex-col items-center justify-center text-center px-8">
-          <Icon icon="solar:sad-circle-bold" className="text-6xl text-muted-foreground mb-4" />
-          <h2 className="font-heading text-xl font-bold mb-2">No Word Available</h2>
-          <p className="text-sm text-muted-foreground mb-8">Check back soon for today's phrase!</p>
-          <button
-            className="bg-primary text-white font-bold py-4 px-8 rounded-2xl text-sm active:scale-[0.97] transition-all"
-            onClick={() => { triggerHaptic(); setTransitionDirection("back"); setPracticeMode(null); resetWotdFlow(); }}
-          >
-            Return Home
-          </button>
-        </div>
-      );
-    }
-
-    // PHASE: INTRO
-    if (wotdPhase === "intro") {
-      return (
-        <div className={`learning-screen h-[100dvh] overflow-hidden bg-background text-foreground font-sans flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-          {/* Back button */}
-          <header className="px-6 pt-12 pb-6">
-            <button
-              className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center"
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); setPracticeMode(null); resetWotdFlow(); }}
-            >
-              <MdArrowBackIosNew className="text-foreground" />
-            </button>
-          </header>
-
-          <main className="flex-1 flex flex-col items-center justify-center px-8 text-center">
-            <div className="w-24 h-24 rounded-full bg-chart-3/20 flex items-center justify-center border-2 border-chart-3/30 mb-6">
-              <Icon icon="solar:sun-bold" className="text-chart-3 text-5xl" />
-            </div>
-            <h1 className="font-heading text-3xl font-bold mb-2">Word of the Day</h1>
-            <p className="text-muted-foreground text-sm">Let's take a look at today's phrase</p>
-          </main>
-
-          <footer className="px-6 flex-shrink-0" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 24px) + 2rem)' }}>
-            <button
-              className="prebook-continue-btn" style={{ width: "100%" }}
-              onClick={() => { triggerHaptic(); setTransitionDirection("forward"); setWotdPhase("word"); }}
-            >
-              Let's Go!
-              <Icon icon="solar:arrow-right-linear" />
-            </button>
-          </footer>
-        </div>
-      );
-    }
-
-    // PHASE: WORD DISPLAY
-    if (wotdPhase === "word") {
-      return (
-        <div className={`learning-screen h-[100dvh] overflow-hidden bg-background text-foreground font-sans flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-          {/* Header */}
-          <header className="px-6 pt-12 pb-4 flex items-center justify-between bg-background">
-            <button
-              className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center"
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); setWotdPhase("intro"); }}
-            >
-              <MdArrowBackIosNew className="text-foreground" />
-            </button>
-            <span className="bg-chart-3/20 text-chart-3 px-4 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider border border-chart-3/20">
-              Today's Word
-            </span>
-            <div className="w-10" />
-          </header>
-
-          <main className="flex-1 px-6 py-6 flex flex-col justify-center space-y-6 min-h-0">
-            {/* Arabic Card */}
-            <div>
-              <p className="text-xs text-muted-foreground font-bold uppercase tracking-wider mb-2 text-right">عربي:</p>
-              <div className="bg-card rounded-3xl p-8 border border-border/50 shadow-md" dir="rtl">
-                <p className="text-3xl font-arabic leading-relaxed text-center">{currentWotd.arabic_text}</p>
-              </div>
-            </div>
-
-            {/* English Card */}
-            <div>
-              <p className="text-xs text-muted-foreground font-bold uppercase tracking-wider mb-2">English:</p>
-              <div className="bg-card rounded-3xl p-8 border border-border/50 shadow-md">
-                <p className="text-xl font-medium text-center">{currentWotd.english_text}</p>
-              </div>
-            </div>
-          </main>
-
-          <footer className="px-6 pt-4 flex-shrink-0" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 24px) + 2rem)' }}>
-            <div className="prebook-action-row">
-              <button
-                className="prebook-audio-btn"
-                onClick={() => { triggerHaptic(); speakAiAudio(currentWotd.arabic_text); }}
-              >
-                <Icon icon="solar:volume-loud-bold" />
-              </button>
-              <button
-                className="prebook-continue-btn"
-                onClick={() => {
-                  triggerHaptic();
-                  setTransitionDirection("forward");
-                  if (wotdExamples.length > 0) {
-                    setWotdPhase("examples");
-                  } else {
-                    setWotdPhase("complete");
-                  }
-                }}
-              >
-                {wotdExamples.length > 0 ? "See Examples" : "Continue"}
-                <Icon icon="solar:arrow-right-linear" />
-              </button>
-            </div>
-          </footer>
-        </div>
-      );
-    }
-
-    // PHASE: EXAMPLES
-    if (wotdPhase === "examples" && wotdExamples.length > 0) {
-      const currentExample = wotdExamples[wotdExampleIndex];
-
-      return (
-        <div className={`learning-screen h-[100dvh] overflow-hidden bg-background text-foreground font-sans flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-          {/* Header */}
-          <header className="px-6 pt-12 pb-4 flex items-center justify-between bg-background">
-            <button
-              className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center"
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); setWotdPhase("word"); }}
-            >
-              <MdArrowBackIosNew className="text-foreground" />
-            </button>
-            <span className="bg-chart-3/20 text-chart-3 px-4 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider border border-chart-3/20">
-              Example {wotdExampleIndex + 1}/{wotdExamples.length}
-            </span>
-            <div className="w-10" />
-          </header>
-
-          <main key={wotdExampleIndex} className="flex-1 px-6 py-6 flex flex-col justify-center space-y-6 swipe-in min-h-0">
-            {/* Arabic */}
-            <div>
-              <p className="text-xs text-muted-foreground font-bold uppercase tracking-wider mb-2 text-right">عربي:</p>
-              <div className="bg-card rounded-3xl p-6 border border-border/50 shadow-md" dir="rtl">
-                <p className="text-2xl font-arabic leading-relaxed text-center">{currentExample.example_arabic}</p>
-              </div>
-            </div>
-
-            {/* English */}
-            <div>
-              <p className="text-xs text-muted-foreground font-bold uppercase tracking-wider mb-2">English:</p>
-              <div className="bg-card rounded-3xl p-6 border-l-4 border-chart-3 border border-border/50">
-                <p className="text-base text-center">{currentExample.example_english}</p>
-              </div>
-            </div>
-
-            {/* Notes */}
-            {currentExample.notes && (
-              <div>
-                <p className="text-xs text-muted-foreground font-bold uppercase tracking-wider mb-2">Note:</p>
-                <div className="bg-muted/30 rounded-3xl p-6 border border-border/30">
-                  <p className="text-sm text-muted-foreground leading-relaxed text-center">{currentExample.notes}</p>
-                </div>
-              </div>
-            )}
-          </main>
-
-          <footer className="px-6 pt-4 flex-shrink-0" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 24px) + 2rem)' }}>
-            <div className="prebook-action-row">
-              <button
-                className="prebook-audio-btn"
-                onClick={() => { triggerHaptic(); speakAiAudio(currentExample.example_arabic); }}
-              >
-                <Icon icon="solar:volume-loud-bold" />
-              </button>
-              <button
-                className="prebook-continue-btn"
-                onClick={() => {
-                  triggerHaptic();
-                  setTransitionDirection("forward");
-                  if (wotdExampleIndex === wotdExamples.length - 1) {
-                    setWotdPhase("complete");
-                  } else {
-                    setWotdExampleIndex(i => i + 1);
-                  }
-                }}
-              >
-                {wotdExampleIndex === wotdExamples.length - 1 ? "Finish" : "Continue"}
-                <Icon icon="solar:arrow-right-linear" />
-              </button>
-            </div>
-          </footer>
-        </div>
-      );
-    }
-
-    // PHASE: COMPLETE
-    if (wotdPhase === "complete") {
-      return (
-        <div className={`learning-screen h-[100dvh] overflow-hidden bg-background text-foreground font-sans flex flex-col ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-          {/* Decorative top gradient */}
-          <div className="relative w-full pt-16 pb-8 flex flex-col items-center">
-            <div className="absolute inset-0 bg-gradient-to-b from-primary/10 via-primary/5 to-transparent" />
-            <div className="relative z-10 flex flex-col items-center">
-              <div className="w-20 h-20 rounded-full bg-primary/15 border-2 border-primary/30 flex items-center justify-center mb-5">
-                <Icon icon="solar:star-bold" className="text-primary text-4xl" />
-              </div>
-              <h1 className="font-heading text-3xl font-bold mb-1">Well Done!</h1>
-              <p className="text-muted-foreground text-sm">Check in tomorrow for a new phrase</p>
-            </div>
-          </div>
-
-          <main className="flex-1 px-6 flex flex-col items-center justify-center min-h-0">
-            {/* Word card */}
-            <div className="bg-card rounded-3xl p-8 border border-border/50 shadow-lg w-full max-w-sm mb-6 relative overflow-hidden">
-              <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-primary via-chart-3 to-secondary" />
-              <p className="text-3xl font-arabic text-center leading-relaxed mb-4" dir="rtl">{currentWotd.arabic_text}</p>
-              <div className="w-12 h-0.5 bg-border/50 mx-auto mb-4" />
-              <p className="text-lg font-medium text-center text-muted-foreground">{currentWotd.english_text}</p>
-              {currentWotd.transliteration && (
-                <p className="text-sm text-primary/60 text-center mt-2 italic">{currentWotd.transliteration}</p>
-              )}
-            </div>
-
-            {/* Stats row */}
-            {wotdExamples.length > 0 && (
-              <div className="flex items-center gap-6 mb-6">
-                <div className="flex flex-col items-center">
-                  <span className="text-2xl font-bold text-primary">{wotdExamples.length}</span>
-                  <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">Examples</span>
-                </div>
-                <div className="w-px h-8 bg-border/50" />
-                <div className="flex flex-col items-center">
-                  <Icon icon="solar:check-circle-bold" className="text-2xl text-chart-4" />
-                  <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">Complete</span>
-                </div>
-              </div>
-            )}
-          </main>
-
-          <footer className="px-6 space-y-3 flex-shrink-0" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 24px) + 1.5rem)' }}>
-            <button
-              className="prebook-continue-btn" style={{ width: "100%" }}
-              onClick={shareIhyaArabicApp}
-            >
-              <Icon icon="solar:share-bold" />
-              Share
-            </button>
-            <button
-              className="prebook-continue-btn" style={{ width: "100%" }}
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); setPracticeMode(null); resetWotdFlow(); }}
-            >
-              <Icon icon="solar:home-2-bold" />
-              Return Home
-            </button>
-          </footer>
-        </div>
-      );
-    }
-  }
-
-  // ---------- PICTURE DESCRIBE SCREEN ----------
-
-  if (practiceMode === "picture-describe") {
-    // Loading state
-    if (loadingPictureLessons) {
-      return (
-        <div className="min-h-screen bg-background text-foreground flex items-center justify-center">
-          <div className="flex flex-col items-center gap-3">
-            <Leapfrog size="50" speed="2.5" color="var(--primary)" />
-            <p className="text-muted-foreground text-sm">Loading lessons...</p>
-          </div>
-        </div>
-      );
-    }
-
-    // PHASE: LESSONS LIST
-    if (picturePhase === "lessons") {
-      return (
-        <div className={`min-h-screen bg-background text-foreground font-sans pb-12 ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-          {/* Header */}
-          <header className="px-6 pt-12 pb-4 flex items-center justify-between sticky top-0 z-20 bg-background backdrop-blur-xl">
-            <button
-              className="w-10 h-10 rounded-full bg-card border border-border/50 flex items-center justify-center"
-              onClick={() => { triggerHaptic(); pictureBackOneStep(); }}
-            >
-              <MdArrowBackIosNew className="text-foreground" />
-            </button>
-            <span className="bg-primary/20 text-primary px-4 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider border border-primary/20">
-              Describe the Picture
-            </span>
-            <div className="w-10" />
-          </header>
-
-          <main className="px-6 space-y-4 mt-2">
-            {pictureDescribeLessons.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-20">
-                <Icon icon="solar:gallery-bold" className="text-muted-foreground/30 text-6xl mb-4" />
-                <p className="text-muted-foreground text-sm">No picture lessons found</p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-4">
-                {pictureDescribeLessons.map((lesson) => (
-                  <button
-                    key={lesson.id}
-                    className="bg-card rounded-3xl border border-border/50 overflow-hidden shadow-sm active:scale-[0.97] transition-all text-left flex flex-col"
-                    onClick={() => { triggerHaptic(); openPictureDescribeLesson(lesson); }}
-                  >
-                    <div className="aspect-[4/3] w-full overflow-hidden bg-muted">
-                      <img src={lesson.image_url} alt={lesson.title} className="w-full h-full object-cover" style={{ pointerEvents: 'none' }} />
-                    </div>
-                    <div className="p-4">
-                      <h3 className="font-heading font-bold text-sm mb-0.5">{lesson.title}</h3>
-                      {lesson.title_ar && <p className="text-xs text-muted-foreground font-arabic" dir="rtl">{lesson.title_ar}</p>}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </main>
-        </div>
-      );
-    }
-
-    // PHASE: INTRO
-    if (picturePhase === "intro" && activePictureLesson) {
-      return (
-        <div className="picture-describe-screen">
-          <header className="picture-describe-header">
-            <button
-              className="picture-back-btn"
-              onClick={() => { triggerHaptic(); pictureBackOneStep(); }}
-            >
-              <MdArrowBackIosNew style={{ fontSize: '1.1rem' }} />
-            </button>
-            <h2 className="picture-describe-title">{activePictureLesson.title}</h2>
-            <div style={{ width: '2.5rem' }} />
-          </header>
-
-          <div style={{ flex: 1, padding: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem', overflowY: 'auto' }}>
-            <img
-              src={activePictureLesson.image_url}
-              alt={activePictureLesson.title}
-              style={{ width: '100%', borderRadius: '1rem', border: '1px solid var(--border)', objectFit: 'cover', boxShadow: '0 10px 40px rgba(0,0,0,0.15)' }}
-            />
-
-            <div style={{ background: 'var(--card)', borderRadius: '1.25rem', padding: '1.25rem', border: '1px solid var(--border)' }}>
-              <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#f59e0b', marginBottom: '0.5rem' }}>
-                Today's Picture
-              </div>
-              <p style={{ fontSize: '0.95rem', lineHeight: 1.6, color: 'var(--foreground)', margin: 0 }}>
-                This is today's picture. Try to describe it in as much detail as possible — include every detail you can see. First, let's go through the vocabulary you'll need.
-              </p>
-            </div>
-          </div>
-
-          <div style={{ padding: '1rem 1.25rem calc(env(safe-area-inset-bottom, 20px) + 1.25rem)' }}>
-            <button
-              style={{
-                width: '100%', padding: '0.95rem', borderRadius: '1rem', border: 'none', cursor: 'pointer',
-                background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-                color: 'white', fontWeight: 700, fontSize: '0.95rem'
-              }}
-              onClick={() => { triggerHaptic(); setPicturePhase("vocab"); }}
-            >
-              Continue to Vocabulary <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    // PHASE: VOCAB CAROUSEL
-    if (picturePhase === "vocab" && activePictureLesson) {
-      return (
-        <div className={`no-scroll-container ${transitionDirection === 'back' ? 'swipe-in-left' : 'swipe-in'}`}>
-          <header className="fixed-header" style={{ justifyContent: 'space-between', paddingTop: '0.5rem' }}>
-            <span
-              style={{ fontSize: '1.5rem', cursor: 'pointer', padding: '0.5rem' }}
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); setPicturePhase("intro"); }}
-            >
-              <MdArrowBackIosNew />
-            </span>
-            <div className="lesson-title-badge" style={{ background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' }}>
-              {activePictureLesson.title}
-            </div>
-          </header>
-
-          {pictureVocab.length === 0 ? (
-            <div className="center-content">
-              <p className="muted">No vocabulary added yet for this lesson.</p>
-              <button
-                className="btn-primary"
-                onClick={() => { triggerHaptic(); openPictureDescribePractice(); }}
-              >
-                Continue to Picture
-              </button>
-            </div>
-          ) : (
-            <>
-              <div key={pictureVocabIndex} className="carousel-content-area swipe-in">
-                <div className="vocab-label" style={{ textAlign: "right", marginBottom: '0.25rem' }}>:عربي</div>
-                <div className="vocab-card" style={{ direction: "rtl", borderColor: '#f59e0b' }}>
-                  <span className="explorer-card-corner top-left"></span>
-                  <span className="explorer-card-corner top-right"></span>
-                  <span className="explorer-card-corner bottom-left"></span>
-                  <span className="explorer-card-corner bottom-right"></span>
-                  <div className="vocab-text-main">
-                    {pictureVocab[pictureVocabIndex].arabic_text || pictureVocab[pictureVocabIndex].arabic}
-                    {pictureVocab[pictureVocabIndex].note && (
-                      <span style={{ display: "block", fontSize: "0.9rem", marginTop: "0.5rem", color: "var(--muted-foreground)" }}>
-                        [{pictureVocab[pictureVocabIndex].note}]
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="vocab-label" style={{ marginBottom: '0.25rem' }}>English:</div>
-                <div className="vocab-card">
-                  <span className="explorer-card-corner top-left"></span>
-                  <span className="explorer-card-corner top-right"></span>
-                  <span className="explorer-card-corner bottom-left"></span>
-                  <span className="explorer-card-corner bottom-right"></span>
-                  <div className="vocab-text-main">{pictureVocab[pictureVocabIndex].english_text || pictureVocab[pictureVocabIndex].english}</div>
-                </div>
-              </div>
-
-              <footer className="sticky-footer">
-                <div style={{ display: 'flex', gap: '0.75rem', width: '100%', alignItems: 'center' }}>
-                  <button
-                    className="btn-nav-arrow"
-                    onClick={() => { if (pictureVocabIndex > 0) { triggerHaptic(); setPictureVocabIndex(i => i - 1); } }}
-                    disabled={pictureVocabIndex === 0}
-                    style={{ opacity: pictureVocabIndex === 0 ? 0.3 : 1 }}
-                  >
-                    <MdArrowBackIosNew />
-                  </button>
-                  <button
-                    className="btn-primary"
-                    style={{ flex: 1, background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' }}
-                    onClick={() => {
-                      triggerHaptic();
-                      if (pictureVocabIndex === pictureVocab.length - 1) {
-                        openPictureDescribePractice();
-                      } else {
-                        setPictureVocabIndex(i => i + 1);
-                      }
-                    }}
-                  >
-                    {pictureVocabIndex === pictureVocab.length - 1 ? "VIEW PICTURE" : "CONTINUE"}
-                  </button>
-                  <button
-                    className="btn-nav-arrow"
-                    onClick={() => { if (pictureVocabIndex < pictureVocab.length - 1) { triggerHaptic(); setPictureVocabIndex(i => i + 1); } }}
-                    disabled={pictureVocabIndex === pictureVocab.length - 1}
-                    style={{ opacity: pictureVocabIndex === pictureVocab.length - 1 ? 0.3 : 1 }}
-                  >
-                    <MdArrowForwardIos />
-                  </button>
-                </div>
-              </footer>
-            </>
-          )}
-        </div>
-      );
-    }
-
-    // PHASE: PICTURE + MIC
-    if (picturePhase === "picture" && activePictureLesson) {
-      return (
-        <div className="picture-describe-screen">
-          {/* Header */}
-          <header className="picture-describe-header">
-            <button
-              className="picture-back-btn"
-              onClick={() => { triggerHaptic(); pictureBackOneStep(); }}
-            >
-              <MdArrowBackIosNew style={{ fontSize: '1.1rem' }} />
-            </button>
-            <h2 className="picture-describe-title">{activePictureLesson.title}</h2>
-          </header>
-
-          {/* Picture */}
-          {/* Picture */}
-          <div className="picture-display-container">
-            <img
-              src={activePictureLesson.image_url}
-              alt={activePictureLesson.title}
-              className="picture-display-image"
-            />
-          </div>
-
-          {/* Bottom Panel */}
-          <div className="bg-card border-t border-border/50 rounded-t-3xl shadow-[0_-10px_40px_rgba(0,0,0,0.05)] flex-shrink-0 flex flex-col relative z-20 pb-safe">
-            {/* Recording indicator panel */}
-            {pictureRecording && (
-              <div className="px-5 pt-4 pb-2">
-                <div className="bg-red-500/5 border border-red-500/20 rounded-2xl p-4 space-y-3">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
-                    <span className="text-xs font-bold uppercase tracking-widest text-red-400">Recording</span>
-                    <span className="ml-auto text-xs font-mono font-bold text-muted-foreground">{pictureRecordingTime}s / {PICTURE_MAX_RECORD_SECONDS}s</span>
-                  </div>
-                  <p className="text-sm text-muted-foreground">Describe what you see in the picture</p>
-                  <div className="w-full h-1 bg-muted rounded-full overflow-hidden">
-                    <div
-                      className="h-full rounded-full transition-all duration-1000 ease-linear"
-                      style={{
-                        width: `${(pictureRecordingTime / PICTURE_MAX_RECORD_SECONDS) * 100}%`,
-                        background: pictureRecordingTime >= PICTURE_MAX_RECORD_SECONDS - 4 ? '#ef4444' : pictureRecordingTime >= PICTURE_MAX_RECORD_SECONDS - 8 ? '#eab308' : '#ef4444',
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {showPictureHint && !pictureCheckingAnswer && (
-              <div className="picture-hint-panel-shell">
-                <div className="picture-hint-panel">
-                  <div className="picture-hint-panel-header">
-                    <h3>Vocabulary Hint</h3>
-                    <button
-                      type="button"
-                      className="picture-hint-close-btn"
-                      onClick={() => { triggerHaptic(); setShowPictureHint(false); }}
-                    >
-                      <Icon icon="solar:close-circle-bold" className="text-xl" />
-                    </button>
-                  </div>
-                  <div className="picture-hint-panel-list">
-                    {pictureVocab.map((item, idx) => (
-                      <div key={idx} className="picture-hint-item">
-                        <span className="hint-arabic">{item.arabic_text || item.arabic}</span>
-                        <span className="hint-divider">-</span>
-                        <span className="hint-english">{item.english_text || item.english}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Button Row */}
-            <div className="px-6 pb-14 pt-4 bg-card">
-              {pictureCheckingAnswer ? (
-                (() => {
-                  const analysisMessages = [
-                    { icon: '🎤', text: 'Transcribing audio...' },
-                    { icon: '📝', text: 'Analysing your sentences...' },
-                    { icon: '📖', text: 'Checking grammar & structure...' },
-                    { icon: '🔍', text: 'Reviewing vocabulary usage...' },
-                    { icon: '🤖', text: 'Preparing feedback...' },
-                    { icon: '✨', text: 'Almost ready...' },
-                  ];
-                  const currentMsg = analysisMessages[Math.min(analysisStep, analysisMessages.length - 1)];
-                  const progress = Math.min(((analysisStep + 1) / analysisMessages.length) * 100, 95);
-                  const randomVocab = pictureVocab[analysisStep % pictureVocab.length];
-                  return (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem' }}>
-                      <div style={{
-                        background: 'var(--card)', borderRadius: '1.25rem', padding: '1.25rem', border: '1px solid var(--border)',
-                        width: '100%', maxWidth: '280px', textAlign: 'center'
-                      }}>
-                        <div style={{ fontSize: '2rem', marginBottom: '0.5rem', animation: 'pulse 1.5s ease-in-out infinite' }}>{currentMsg.icon}</div>
-                        <p style={{ color: 'var(--foreground)', fontSize: '0.9rem', fontWeight: 600, margin: '0 0 0.75rem' }}>{currentMsg.text}</p>
-                        <div style={{ height: '4px', borderRadius: '2px', background: 'var(--muted)', overflow: 'hidden' }}>
-                          <div style={{ height: '100%', width: `${progress}%`, background: 'var(--primary)', borderRadius: '2px', transition: 'width 1.5s ease-out' }} />
-                        </div>
-                      </div>
-                      {randomVocab && (
-                        <div style={{
-                          background: 'var(--muted)', borderRadius: '1rem', padding: '0.85rem 1.25rem', border: '1px solid var(--border)',
-                          textAlign: 'center', animation: 'slideUp 0.4s ease-out'
-                        }}>
-                          <div style={{ fontSize: '0.6rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted-foreground)', marginBottom: '0.35rem' }}>Did you say?</div>
-                          <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.2rem', fontWeight: 600, color: 'var(--primary)' }}>{randomVocab.arabic_text || randomVocab.arabic}</div>
-                          <div style={{ fontSize: '0.8rem', color: 'var(--muted-foreground)', marginTop: '0.15rem' }}>{randomVocab.english_text || randomVocab.english}</div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()
-              ) : (
-                <div className="flex items-center justify-center gap-12">
-                  {/* Hint Button — accessible even while recording */}
-                  {pictureVocab.length > 0 && (
-                    <button
-                      onClick={() => { triggerHaptic(); setShowPictureHint(!showPictureHint); }}
-                      className={`w-14 h-14 rounded-2xl flex items-center justify-center transition-colors active:scale-95 border ${
-                        showPictureHint
-                          ? 'bg-amber-500/15 border-amber-500/30 text-amber-500'
-                          : 'bg-gradient-to-br from-amber-500/10 to-yellow-500/10 border-amber-500/20 text-amber-500'
-                      }`}
-                    >
-                      <Icon icon="solar:lightbulb-bolt-bold" className="text-2xl" />
-                    </button>
-                  )}
-
-                  {/* Mic / Stop Button */}
-                  <button
-                    onClick={() => {
-                      triggerHaptic();
-                      if (pictureRecording) {
-                        stopPictureRecording();
-                      } else {
-                        startPictureRecording();
-                      }
-                    }}
-                    className={`w-[4.5rem] h-[4.5rem] rounded-full flex items-center justify-center shadow-lg transition-all duration-200 text-white select-none ${pictureRecording
-                        ? 'bg-red-500 scale-110 shadow-[0_0_30px_rgba(239,68,68,0.4)]'
-                        : 'bg-primary active:scale-95 shadow-[0_4px_20px_rgba(224,159,62,0.3)]'
-                      }`}
-                  >
-                    <Icon
-                      icon={pictureRecording ? "solar:stop-bold" : "solar:microphone-bold"}
-                      className="text-3xl"
-                    />
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Error display */}
-          {speechError && (
-            <p style={{ color: '#dc2626', textAlign: 'center', fontSize: '0.85rem', margin: '0 1rem 0.5rem', padding: '0.5rem 1rem', background: 'rgba(220,38,38,0.08)', borderRadius: '8px' }}>
-              {speechError}
-            </p>
-          )}
-        </div>
-      );
-    }
-
-    // PHASE: SILENCE — no speech detected
-    if (picturePhase === "silence" && activePictureLesson) {
-      return (
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '2rem', gap: '1.5rem' }}>
-          <div style={{ fontSize: '3rem' }}>🔇</div>
-          <div style={{ textAlign: 'center' }}>
-            <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--foreground)', marginBottom: '0.5rem' }}>We didn't hear anything</div>
-            <div style={{ fontSize: '0.85rem', color: 'var(--muted-foreground)', lineHeight: 1.6 }}>Make sure your microphone is working and try speaking clearly in Arabic.</div>
-          </div>
-          <button
-            style={{ padding: '0.9rem 2rem', borderRadius: '1rem', border: 'none', cursor: 'pointer', background: 'var(--primary)', color: 'white', fontWeight: 700, fontSize: '0.93rem' }}
-            onClick={() => { triggerHaptic(); setPicturePhase("picture"); setPictureTranscript(""); }}
-          >
-            Try Again
-          </button>
-        </div>
-      );
-    }
-
-    // PHASE: NOT ARABIC — user spoke in wrong language
-    if (picturePhase === "not_arabic" && activePictureLesson) {
-      return (
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '2rem', gap: '1.5rem' }}>
-          <div style={{ fontSize: '3rem' }}>🗣️</div>
-          <div style={{ textAlign: 'center' }}>
-            <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--foreground)', marginBottom: '0.5rem' }}>Please speak in Arabic</div>
-            <div style={{ fontSize: '0.85rem', color: 'var(--muted-foreground)', lineHeight: 1.6 }}>It sounds like you were speaking in another language. Try again and describe the picture in Arabic using the vocabulary words.</div>
-          </div>
-          <button
-            style={{ padding: '0.9rem 2rem', borderRadius: '1rem', border: 'none', cursor: 'pointer', background: 'var(--primary)', color: 'white', fontWeight: 700, fontSize: '0.93rem' }}
-            onClick={() => { triggerHaptic(); setPicturePhase("picture"); setPictureTranscript(""); }}
-          >
-            Try Again
-          </button>
-        </div>
-      );
-    }
-
-    // PHASE: TOO SHORT — answer was too brief
-    if (picturePhase === "too_short" && activePictureLesson) {
-      return (
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '2rem', gap: '1.5rem' }}>
-          <div style={{ fontSize: '3rem' }}>📝</div>
-          <div style={{ textAlign: 'center' }}>
-            <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--foreground)', marginBottom: '0.5rem' }}>Your answer was too short</div>
-            <div style={{ fontSize: '0.85rem', color: 'var(--muted-foreground)', lineHeight: 1.6 }}>Try to describe the picture in more detail — aim for at least 3-4 sentences using the vocabulary words.</div>
-          </div>
-          <button
-            style={{ padding: '0.9rem 2rem', borderRadius: '1rem', border: 'none', cursor: 'pointer', background: 'var(--primary)', color: 'white', fontWeight: 700, fontSize: '0.93rem' }}
-            onClick={() => { triggerHaptic(); setPicturePhase("picture"); setPictureTranscript(""); }}
-          >
-            Try Again
-          </button>
-        </div>
-      );
-    }
-
-    // PHASE: AI FEEDBACK WALKTHROUGH (Interactive)
-    if (picturePhase === "feedback" && activePictureLesson) {
-      const steps = pictureFeedbackSteps;
-      const currentStep = steps[pictureFeedbackIndex];
-      const isLastStep = pictureFeedbackIndex >= steps.length - 1;
-      const allRevealed = pictureFeedbackIndex >= steps.length;
-      // Check if current step is a challenge that needs completing
-      const isChallenge = currentStep && (currentStep.type === 'correction_challenge' || currentStep.type === 'speak_challenge');
-      const challengeDone = challengeCompleted[pictureFeedbackIndex];
-
-      return (
-        <div className="picture-describe-screen" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 20px) + 2rem)' }}>
-          {/* Header */}
-          <header className="picture-describe-header" style={{ position: 'sticky', top: 0, zIndex: 10 }}>
-            <button
-              className="picture-back-btn"
-              onClick={() => { triggerHaptic(); pictureBackOneStep(); }}
-            >
-              <MdArrowBackIosNew style={{ fontSize: '1.1rem' }} />
-            </button>
-            <h2 className="picture-describe-title">{activePictureLesson.title}</h2>
-          </header>
-
-          {/* Picture at top — compact */}
-          <div style={{ padding: '0.75rem 1rem 0' }}>
-            <img
-              src={activePictureLesson.image_url}
-              alt={activePictureLesson.title}
-              style={{ width: '100%', height: '130px', objectFit: 'cover', borderRadius: '1rem', border: '1px solid var(--border)' }}
-            />
-          </div>
-
-          {/* Rating badge */}
-          {pictureScore && (
-            <div style={{ display: 'flex', justifyContent: 'center', margin: '0.75rem 0' }}>
-              <div style={{
-                background: pictureScore === 'excellent' ? 'rgba(34,197,94,0.1)' : pictureScore === 'good' ? 'rgba(59,130,246,0.1)' : 'rgba(234,179,8,0.1)',
-                border: `1px solid ${pictureScore === 'excellent' ? 'rgba(34,197,94,0.3)' : pictureScore === 'good' ? 'rgba(59,130,246,0.3)' : 'rgba(234,179,8,0.3)'}`,
-                borderRadius: '1rem', padding: '0.4rem 1.25rem', display: 'flex', alignItems: 'center', gap: '0.4rem'
-              }}>
-                <span style={{ fontSize: '1.1rem', fontWeight: 800, color: pictureScore === 'excellent' ? '#22c55e' : pictureScore === 'good' ? '#3b82f6' : '#eab308', textTransform: 'capitalize' }}>
-                  {pictureScore}
-                </span>
-              </div>
-            </div>
-          )}
-
-          {/* Transcript preview — only on first step */}
-          {pictureTranscript && pictureFeedbackIndex === 0 && (
-            <div style={{ padding: '0 1.25rem', marginBottom: '0.75rem' }}>
-              <div style={{ background: 'var(--muted)', borderRadius: '1rem', padding: '0.85rem', border: '1px solid var(--border)' }}>
-                <div style={{ fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted-foreground)', marginBottom: '0.35rem' }}>What you said:</div>
-                <p dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.05rem', lineHeight: 1.7, color: 'var(--foreground)', margin: 0 }}>{pictureTranscript}</p>
-              </div>
-            </div>
-          )}
-
-          {/* Feedback step cards */}
-          <div style={{ padding: '0 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            {steps.slice(0, pictureFeedbackIndex + 1).map((step, idx) => (
-              <div key={idx} style={{
-                background: 'var(--card)', borderRadius: '1.25rem', padding: '1.15rem', border: '1px solid var(--border)',
-                animation: idx === pictureFeedbackIndex ? 'slideUp 0.3s ease-out' : 'none'
-              }}>
-                {/* SEGMENT */}
-                {step.type === 'segment' && (
-                  <>
-                    <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.1rem', fontWeight: 600, marginBottom: '0.6rem', color: 'var(--primary)', lineHeight: 1.8 }}>
-                      "{step.snippet}"
-                    </div>
-                    <p style={{ fontSize: '0.88rem', lineHeight: 1.6, color: 'var(--foreground)', margin: 0 }}>
-                      {step.analysis}
-                    </p>
-                    {step.tip && (
-                      <div style={{ background: 'rgba(234,179,8,0.08)', borderRadius: '0.75rem', padding: '0.65rem', marginTop: '0.5rem', borderLeft: '3px solid #eab308' }}>
-                        <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#eab308' }}>💡 </span>
-                        <span style={{ fontSize: '0.83rem', color: 'var(--foreground)' }}>{step.tip}</span>
-                      </div>
-                    )}
-                    {step.teach && (
-                      <div style={{ background: 'rgba(20,184,166,0.08)', borderRadius: '0.75rem', padding: '0.65rem', marginTop: '0.5rem', borderLeft: '3px solid #14b8a6' }}>
-                        <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#14b8a6', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '0.4rem' }}>
-                          📚 {step.teach.label}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.25rem' }}>
-                          <button
-                            onClick={() => { triggerHapticOnly(); speakArabic(step.teach.arabic); }}
-                            style={{ background: 'rgba(20,184,166,0.15)', border: 'none', cursor: 'pointer', fontSize: '1.1rem', width: 36, height: 36, borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#14b8a6', flexShrink: 0 }}
-                          >🔊</button>
-                          <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.1rem', fontWeight: 600, color: '#14b8a6' }}>{step.teach.arabic}</div>
-                        </div>
-                        <div style={{ fontSize: '0.8rem', color: 'var(--muted-foreground)', paddingLeft: '1.6rem' }}>{step.teach.english}</div>
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* CORRECTION CHALLENGE */}
-                {step.type === 'correction_challenge' && (
-                  <>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#f59e0b', marginBottom: '0.6rem' }}>
-                      🔄 Practice Correction
-                    </div>
-                    <p style={{ fontSize: '0.88rem', color: 'var(--foreground)', marginBottom: '0.6rem' }}>{step.instruction}</p>
-                    <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
-                      <div style={{ flex: 1, background: 'rgba(239,68,68,0.08)', borderRadius: '0.75rem', padding: '0.6rem', borderLeft: '3px solid #ef4444' }}>
-                        <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#ef4444', marginBottom: '0.25rem' }}>You said:</div>
-                        <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1rem', color: '#ef4444' }}>{step.original}</div>
-                      </div>
-                      <div style={{ flex: 1, background: 'rgba(34,197,94,0.08)', borderRadius: '0.75rem', padding: '0.6rem', borderLeft: '3px solid #22c55e' }}>
-                        <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#22c55e', marginBottom: '0.25rem' }}>Say this:</div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                          <button
-                            onClick={() => { triggerHapticOnly(); speakArabic(step.corrected); }}
-                            style={{ background: 'rgba(34,197,94,0.15)', border: 'none', cursor: 'pointer', fontSize: '1rem', width: 32, height: 32, borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#22c55e', flexShrink: 0 }}
-                          >🔊</button>
-                          <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1rem', color: '#22c55e', fontWeight: 600 }}>{step.corrected}</div>
-                        </div>
-                      </div>
-                    </div>
-                    {/* Mic button — show if not completed AND not currently checking */}
-                    {idx === pictureFeedbackIndex && !challengeCompleted[idx] && !challengeChecking && (
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem' }}>
-                        {/* Show failed result + retry prompt */}
-                        {challengeResult[idx] && !challengeResult[idx].good && (
-                          <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(239,68,68,0.08)', width: '100%', marginBottom: '0.25rem' }}>
-                            <div style={{ color: '#ef4444', fontSize: '0.83rem', fontWeight: 600, marginBottom: '0.25rem' }}>
-                              ✗ {challengeResult[idx].feedback}
-                            </div>
-                            <div style={{ color: 'var(--muted-foreground)', fontSize: '0.75rem' }}>Try again or skip</div>
-                          </div>
-                        )}
-                        <div style={{ display: 'flex', justifyContent: 'center', gap: '0.75rem' }}>
-                          <button
-                            style={{
-                              width: 56, height: 56, borderRadius: '50%', border: 'none', cursor: 'pointer',
-                              background: challengeRecording ? '#ef4444' : 'var(--primary)', color: 'white',
-                              fontSize: '1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                              animation: challengeRecording ? 'micPulse 1.5s ease-in-out infinite' : 'none',
-                              boxShadow: '0 4px 15px rgba(0,0,0,0.2)'
-                            }}
-                            onClick={() => {
-                              triggerHaptic();
-                              if (challengeRecording) { stopChallengeRecording(idx); }
-                              else { startChallengeRecording(idx); }
-                            }}
-                          >
-                            <Icon icon={challengeRecording ? "solar:stop-bold" : "solar:microphone-bold"} style={{ fontSize: '1.6rem' }} />
-                          </button>
-                          <button
-                            style={{ padding: '0.5rem 1rem', borderRadius: '2rem', border: '1px solid var(--border)', background: 'var(--muted)', color: 'var(--muted-foreground)', fontSize: '0.8rem', cursor: 'pointer', alignSelf: 'center' }}
-                            onClick={() => { triggerHaptic(); setChallengeCompleted(prev => ({ ...prev, [idx]: true })); }}
-                          >
-                            Skip <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    {/* Success result */}
-                    {challengeCompleted[idx] && challengeResult[idx]?.good && (
-                      <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(34,197,94,0.08)' }}>
-                        <div style={{ color: '#22c55e', fontSize: '0.85rem', fontWeight: 600 }}>
-                          ✓ {challengeResult[idx].feedback}
-                        </div>
-                      </div>
-                    )}
-                    {/* Skipped (not good or no result) */}
-                    {challengeCompleted[idx] && !challengeResult[idx]?.good && (
-                      <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(156,163,175,0.08)' }}>
-                        <div style={{ color: 'var(--muted-foreground)', fontSize: '0.83rem' }}>Skipped</div>
-                      </div>
-                    )}
-                    {challengeChecking && idx === pictureFeedbackIndex && (
-                      <div style={{ textAlign: 'center', color: 'var(--muted-foreground)', fontSize: '0.8rem' }}>
-                        <span style={{ animation: 'pulse 1s ease-in-out infinite' }}>Checking your pronunciation...</span>
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* SPEAK CHALLENGE (follow-up question) */}
-                {step.type === 'speak_challenge' && (
-                  <>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#8b5cf6', marginBottom: '0.6rem' }}>
-                      Follow-up Challenge
-                    </div>
-                    <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.05rem', color: 'var(--foreground)', marginBottom: '0.35rem', fontWeight: 600, lineHeight: 1.8, textAlign: 'right', unicodeBidi: 'plaintext' }}>{step.prompt}</div>
-                    {step.promptTranslation && (
-                      <p style={{ fontSize: '0.83rem', color: 'var(--muted-foreground)', margin: '0 0 0.5rem 0' }}>{step.promptTranslation}</p>
-                    )}
-                    {step.starterWords?.length > 0 && (
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.6rem', justifyContent: 'flex-end' }}>
-                        {step.starterWords.map((word, wi) => (
-                          <span key={wi} dir="rtl" style={{ fontFamily: 'var(--font-arabic)', background: 'rgba(139,92,246,0.1)', color: '#8b5cf6', padding: '0.3rem 0.7rem', borderRadius: '2rem', fontSize: '0.85rem', fontWeight: 600 }}>{word}</span>
-                        ))}
-                      </div>
-                    )}
-                    {/* Legacy hint fallback */}
-                    {!step.starterWords && step.hint && (
-                      <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '0.95rem', color: 'var(--muted-foreground)', marginBottom: '0.6rem', fontStyle: 'italic' }}>
-                        {step.hint}
-                      </div>
-                    )}
-                    {/* Mic button — show if not completed AND not currently checking */}
-                    {idx === pictureFeedbackIndex && !challengeCompleted[idx] && !challengeChecking && (
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem' }}>
-                        {/* Show failed result + retry prompt */}
-                        {challengeResult[idx] && !challengeResult[idx].good && (
-                          <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(239,68,68,0.08)', width: '100%', marginBottom: '0.25rem' }}>
-                            <div style={{ color: '#ef4444', fontSize: '0.83rem', fontWeight: 600, marginBottom: '0.25rem' }}>
-                              {challengeResult[idx].feedback}
-                            </div>
-                            <div style={{ color: 'var(--muted-foreground)', fontSize: '0.75rem' }}>Try again — answer in Arabic</div>
-                          </div>
-                        )}
-                        <div style={{ display: 'flex', justifyContent: 'center', gap: '0.75rem', alignItems: 'center' }}>
-                          <div style={{ position: 'relative', width: 84, height: 84, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            {challengeRecording && (
-                              <svg
-                                width="84"
-                                height="84"
-                                viewBox="0 0 84 84"
-                                aria-hidden="true"
-                                style={{ position: 'absolute', inset: 0, transform: 'rotate(-90deg)', pointerEvents: 'none' }}
-                              >
-                                <circle cx="42" cy="42" r="38" fill="none" stroke="rgba(139,92,246,0.16)" strokeWidth="4" />
-                                <circle
-                                  cx="42"
-                                  cy="42"
-                                  r="38"
-                                  fill="none"
-                                  stroke="#8b5cf6"
-                                  strokeWidth="4"
-                                  strokeLinecap="round"
-                                  strokeDasharray="238.76"
-                                  strokeDashoffset="238.76"
-                                  style={{ animation: 'challengeRingProgress 60s linear forwards' }}
-                                />
-                              </svg>
-                            )}
-                            <button
-                              style={{
-                                width: 56, height: 56, borderRadius: '50%', border: 'none', cursor: 'pointer',
-                                background: challengeRecording ? '#ef4444' : '#8b5cf6', color: 'white',
-                                fontSize: '1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                animation: challengeRecording ? 'micPulse 1.5s ease-in-out infinite' : 'none',
-                                boxShadow: '0 4px 15px rgba(0,0,0,0.2)'
-                              }}
-                              onClick={() => {
-                                triggerHaptic();
-                                if (challengeRecording) { stopChallengeRecording(idx); }
-                                else { startChallengeRecording(idx); }
-                              }}
-                            >
-                              <Icon icon={challengeRecording ? "solar:stop-bold" : "solar:microphone-bold"} style={{ fontSize: '1.6rem' }} />
-                            </button>
-                          </div>
-                          {!challengeRecording && (
-                            <button
-                              style={{ padding: '0.5rem 1rem', borderRadius: '2rem', border: '1px solid var(--border)', background: 'var(--muted)', color: 'var(--muted-foreground)', fontSize: '0.8rem', cursor: 'pointer' }}
-                              onClick={() => { triggerHaptic(); setChallengeCompleted(prev => ({ ...prev, [idx]: true })); }}
-                            >
-                              Skip <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                    {/* Success result */}
-                    {challengeCompleted[idx] && challengeResult[idx]?.good && (
-                      <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(139,92,246,0.08)' }}>
-                        <div style={{ color: '#8b5cf6', fontSize: '0.85rem', fontWeight: 600 }}>
-                          ✓ {challengeResult[idx].feedback}
-                        </div>
-                      </div>
-                    )}
-                    {/* Failed result (one attempt only) */}
-                    {challengeCompleted[idx] && challengeResult[idx] && !challengeResult[idx].good && (
-                      <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(239,68,68,0.08)' }}>
-                        <div style={{ color: '#ef4444', fontSize: '0.85rem', fontWeight: 600 }}>
-                          {challengeResult[idx].feedback}
-                        </div>
-                      </div>
-                    )}
-                    {/* Skipped (no result) */}
-                    {challengeCompleted[idx] && !challengeResult[idx] && (
-                      <div style={{ textAlign: 'center', padding: '0.5rem', borderRadius: '0.75rem', background: 'rgba(156,163,175,0.08)' }}>
-                        <div style={{ color: 'var(--muted-foreground)', fontSize: '0.83rem' }}>Skipped</div>
-                      </div>
-                    )}
-                    {challengeChecking && idx === pictureFeedbackIndex && (
-                      <div style={{ textAlign: 'center', color: 'var(--muted-foreground)', fontSize: '0.8rem' }}>
-                        <span style={{ animation: 'pulse 1s ease-in-out infinite' }}>Checking your response...</span>
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* IMPROVEMENT SUGGESTION */}
-                {step.type === 'improvement' && (
-                  <>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#3b82f6', marginBottom: '0.6rem' }}>
-                      📈 Level Up Your Answer
-                    </div>
-                    <p style={{ fontSize: '0.88rem', color: 'var(--foreground)', marginBottom: '0.6rem', lineHeight: 1.6 }}>{step.suggestion}</p>
-                    {step.example && (
-                      <div style={{ background: 'rgba(59,130,246,0.08)', borderRadius: '0.75rem', padding: '0.75rem', borderLeft: '3px solid #3b82f6' }}>
-                        <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#3b82f6', marginBottom: '0.3rem' }}>Try saying:</div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                          <button
-                            onClick={() => { triggerHapticOnly(); speakArabic(step.example); }}
-                            style={{ background: 'rgba(59,130,246,0.15)', border: 'none', cursor: 'pointer', fontSize: '1.1rem', width: 36, height: 36, borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#3b82f6', flexShrink: 0 }}
-                          >🔊</button>
-                          <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.05rem', color: '#3b82f6', fontWeight: 600, lineHeight: 1.8 }}>{step.example}</div>
-                        </div>
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* VOCAB CHECK */}
-                {step.type === 'vocab_check' && (() => {
-                  const used = step.used?.length ?? 0;
-                  const total = pictureVocab.length || 1;
-                  const ratio = used / total;
-                  const label = ratio >= 0.75 ? 'You used most of the vocabulary' : ratio >= 0.5 ? 'You used a good amount of the vocabulary' : 'You used some of the vocabulary';
-                  const labelColor = ratio >= 0.75 ? '#22c55e' : ratio >= 0.5 ? '#3b82f6' : '#f59e0b';
-                  return (
-                    <>
-                      <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted-foreground)', marginBottom: '0.6rem' }}>
-                        Vocabulary Check
-                      </div>
-                      <div style={{ fontSize: '1.05rem', fontWeight: 700, color: labelColor, marginBottom: '0.4rem' }}>
-                        {label}
-                      </div>
-                      {step.used?.length > 0 && (
-                        <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '0.83rem', color: 'var(--muted-foreground)', marginBottom: '0.3rem' }}>
-                          {step.used.join('، ')}
-                        </div>
-                      )}
-                      {step.missed?.length > 0 && (
-                        <div style={{ fontSize: '0.8rem', color: 'var(--muted-foreground)', margin: 0 }}>
-                          <span style={{ fontWeight: 600 }}>Missed: </span>
-                          <span dir="rtl" style={{ fontFamily: 'var(--font-arabic)' }}>{step.missed.join('، ')}</span>
-                        </div>
-                      )}
-                    </>
-                  );
-                })()}
-              </div>
-            ))}
-          </div>
-
-          {/* Continue / Action buttons */}
-          <div style={{ padding: '1.25rem 1.25rem 0', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            {!allRevealed ? (
-              <button
-                style={{
-                  width: '100%', padding: '0.9rem', borderRadius: '1rem', border: 'none', cursor: 'pointer',
-                  background: ((isChallenge && !challengeDone) || challengeChecking) ? 'var(--muted)' : 'var(--primary)',
-                  color: ((isChallenge && !challengeDone) || challengeChecking) ? 'var(--muted-foreground)' : 'white',
-                  fontWeight: 700, fontSize: '0.93rem',
-                  opacity: ((isChallenge && !challengeDone) || challengeChecking) ? 0.5 : 1,
-                  pointerEvents: ((isChallenge && !challengeDone) || challengeChecking) ? 'none' : 'auto'
-                }}
-                onClick={() => { triggerHaptic(); setPictureFeedbackIndex(pictureFeedbackIndex + 1); }}
-              >
-                Continue <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-              </button>
-            ) : (
-              <>
-                {/* أحسنت congratulations */}
-                <div style={{
-                  textAlign: 'center', padding: '1.5rem', borderRadius: '1.25rem',
-                  background: 'linear-gradient(135deg, rgba(34,197,94,0.1), rgba(59,130,246,0.1))',
-                  border: '1px solid rgba(34,197,94,0.2)'
-                }}>
-                  <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '2rem', fontWeight: 700, color: '#22c55e', marginBottom: '0.25rem' }}>أحسنت!</div>
-                  <div style={{ fontSize: '0.85rem', color: 'var(--muted-foreground)' }}>Great job completing this lesson!</div>
-                  {pictureScore && (
-                    <div style={{ marginTop: '0.5rem' }}>
-                      <div style={{
-                        fontSize: '1.3rem', fontWeight: 700,
-                        color: pictureScore === 'excellent' ? '#22c55e' : pictureScore === 'good' ? '#3b82f6' : '#f59e0b'
-                      }}>
-                        {pictureScore === 'excellent' ? 'Excellent' : pictureScore === 'good' ? 'Good' : 'Fair'}
-                      </div>
-                      {pictureVocabStats && (() => {
-                        const r = pictureVocabStats.vocabUsed / (pictureVocabStats.vocabTotal || 1);
-                        const vl = r >= 0.75 ? 'Used most of the vocabulary' : r >= 0.5 ? 'Used a good amount of vocabulary' : 'Used some of the vocabulary';
-                        return <div style={{ fontSize: '0.8rem', color: 'var(--muted-foreground)', marginTop: '0.25rem' }}>{vl}</div>;
-                      })()}
-                    </div>
-                  )}
-                </div>
-                <button
-                  style={{
-                    width: '100%', padding: '0.9rem', borderRadius: '1rem', background: 'var(--primary)', border: 'none',
-                    color: 'white', fontWeight: 700, fontSize: '0.88rem', cursor: 'pointer'
-                  }}
-                  onClick={() => { triggerHaptic(); setPicturePhase("completed"); }}
-                >
-                  ✓ Done
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    // PHASE: COMPLETED
-    if (picturePhase === "completed" && activePictureLesson) {
-      return (
-        <div className="picture-describe-screen">
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '2rem 1.5rem', textAlign: 'center', gap: '1.25rem' }}>
-            <div style={{ fontSize: '4rem', lineHeight: 1 }}>🎉</div>
-            <div>
-              <h1 style={{
-                fontSize: '1.9rem', fontWeight: 800, margin: '0 0 0.4rem',
-                background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-                WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', backgroundClip: 'text'
-              }}>
-                Congratulations!
-              </h1>
-              <div dir="rtl" style={{ fontFamily: 'var(--font-arabic)', fontSize: '1.5rem', fontWeight: 700, color: '#22c55e' }}>
-                أحسنت!
-              </div>
-            </div>
-            <img
-              src={activePictureLesson.image_url}
-              alt={activePictureLesson.title}
-              style={{ width: '60%', maxWidth: '240px', borderRadius: '1rem', border: '1px solid var(--border)', objectFit: 'cover', boxShadow: '0 10px 30px rgba(0,0,0,0.15)' }}
-            />
-            <p style={{ fontSize: '1rem', color: 'var(--foreground)', lineHeight: 1.6, margin: 0, maxWidth: '320px' }}>
-              You've completed today's picture description. Be sure to check back tomorrow for a new picture!
-            </p>
-          </div>
-          <div style={{ padding: '1rem 1.25rem calc(env(safe-area-inset-bottom, 20px) + 1.25rem)' }}>
-            <button
-              style={{
-                width: '100%', padding: '0.95rem', borderRadius: '1rem', border: 'none', cursor: 'pointer',
-                background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-                color: 'white', fontWeight: 700, fontSize: '0.95rem'
-              }}
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); exitPictureToHome(true); }}
-            >
-              Home
-            </button>
-          </div>
-        </div>
-      );
-    }
-  }
-
-  // ---------- SPEAKING MODES & LESSONS SCREEN ----------
-
-  if (practiceMode === "speaking" && !activeSpeakingLesson) {
-    return (
-      <div className={`explorer-shell ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-        {/* Aged paper texture overlay */}
-        <div className="texture-overlay" />
-
-        {/* Explorer Header */}
-        <header className="explorer-region-header">
-          <div className="explorer-region-header-content">
-            <button
-              className="explorer-back-btn"
-              onClick={() => { triggerHaptic(); setTransitionDirection("back"); setPracticeMode(null); setSelectedSpeakingMode(null); setSpeakingLessons([]); }}
-            >
-              <span className="explorer-back-icon">◀</span>
-            </button>
-            <div className="explorer-region-title-wrap">
-              <h1 className="explorer-region-title">🎤 تمارين النطق</h1>
-              <p className="explorer-region-subtitle" style={{ color: 'var(--secondary)' }}>Speaking Practice</p>
-            </div>
-          </div>
-        </header>
-
-        {/* Main Content */}
-        <main className="explorer-region-main">
-          {/* Decorative blurs */}
-          <div className="explorer-blur" style={{ top: '2rem', right: '-3rem', background: 'var(--secondary)', opacity: 0.15 }} />
-          <div className="explorer-blur explorer-blur-2" />
-
-          <div className="explorer-region-content">
-            {loadingSpeakingModes ? (
-              <div className="explorer-loading">
-                <Leapfrog size="40" speed="2.5" color="var(--secondary)" />
-                <p>Loading modes...</p>
-              </div>
-            ) : speakingModes.length === 0 ? (
-              <div className="explorer-empty">
-                <Icon icon="solar:microphone-3-bold" className="explorer-empty-icon" />
-                <p>No speaking modes found</p>
-              </div>
-            ) : (
-              <div className="speaking-modes-grid">
-                {/* Database-driven speaking modes */}
-                {speakingModes.map((mode) => {
-                  const isSelected = selectedSpeakingMode === mode.id;
-                  // Pick emoji based on mode name
-                  const modeEmoji = mode.name?.toLowerCase().includes('read') ? '📖'
-                    : mode.name?.toLowerCase().includes('translat') ? '🔄'
-                      : '🎤';
-
-                  return (
-                    <div key={mode.id} className="explorer-stage-wrap">
-                      <button
-                        onClick={() => { triggerHaptic(); loadSpeakingLessons(mode.id); }}
-                        className={`speaking-feature-card ${isSelected ? 'speaking-feature-active' : ''}`}
-                      >
-                        <div className="speaking-feature-emoji">{modeEmoji}</div>
-                        <h3 className="speaking-feature-title">{mode.name || "Mode"}</h3>
-                        <p className="speaking-feature-desc">{mode.description}</p>
-                        {isSelected && <div className="speaking-feature-expand-hint">▼</div>}
-                      </button>
-
-                      {/* Lessons List */}
-                      {isSelected && (
-                        <div className="explorer-lessons-wrap">
-                          {loadingSpeakingLessons ? (
-                            <div className="explorer-lessons-loading">
-                              <Leapfrog size="30" speed="2.5" color="#f59e0b" />
-                            </div>
-                          ) : speakingLessons.length === 0 ? (
-                            <p className="explorer-lessons-empty">No lessons found</p>
-                          ) : (
-                            <div className="explorer-lessons-list">
-                              {speakingLessons.map((lesson) => {
-                                const lessonCompleted = isSpeakingLessonCompleted(lesson.id);
-
-                                return (
-                                  <button
-                                    key={lesson.id}
-                                    onClick={() => { triggerHaptic(); openSpeakingLesson(lesson); }}
-                                    className={`explorer-lesson-card ${lessonCompleted ? 'completed' : ''}`}
-                                  >
-                                    <div className="explorer-lesson-status">
-                                      {lessonCompleted ? (
-                                        <Icon icon="solar:check-circle-bold" className="explorer-lesson-check" style={{ color: 'var(--secondary)' }} />
-                                      ) : (
-                                        <div className="explorer-lesson-dot" style={{ background: 'var(--secondary)' }} />
-                                      )}
-                                    </div>
-                                    <div className="explorer-lesson-info">
-                                      <h4 className="explorer-lesson-title">{lesson.title}</h4>
-                                      <p className="explorer-lesson-desc">{lesson.prompt_text}</p>
-                                    </div>
-                                    {!lessonCompleted && (
-                                      <div className="explorer-lesson-play" style={{ background: 'var(--secondary)' }}>
-                                        <Icon icon="solar:microphone-3-bold" />
-                                      </div>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </main>
-
-        {/* Global Transition Overlay */}
-        {transitioning && (
-          <div className="transition-overlay">
-            <div className="transition-card">
-              <Leapfrog size="40" speed="2.5" color="var(--secondary)" />
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  // ---------- PRE-BOOK LESSON SCREEN ----------
-
-  if (activeLesson && activeLesson.lesson_format === 'prebook') {
-    return (
-      <PreBookLesson
-        items={prebookItems}
-        loading={loadingPrebookItems || loadingQuestions}
-        error={prebookLoadError}
-        onComplete={({ xp, maxStreak, accuracy }) => {
-          saveLessonProgress(3);
-          backToLessons();
-        }}
-        onExit={backToLessons}
-      />
-    );
-  }
-
-  // ---------- QUIZ SCREEN ----------
-
-  if (activeLesson && quizActive) {
-    const currentQuestion = questions[currentQuestionIndex];
-
-    // FULL PAGE CELEBRATION - Early return when quiz passed
-    if (quizFinished && hearts > 0) {
-      return (
-        <div className="celebration-fullpage">
-          {/* Quiz Pass Sound */}
-          <audio autoPlay>
-            <source src="/Quiz pass123.mp3" type="audio/mpeg" />
-          </audio>
-
-          <div className="celebration-lottie">
-            <DotLottieReact
-              src="/animations/done.lottie"
-              loop
-              autoplay
-              style={{ width: '260px', height: '260px' }}
-            />
-          </div>
-
-          <h1 className="celebration-title-grand">Well Done!</h1>
-          <p className="celebration-subtitle-grand">
-            You've mastered this lesson
-          </p>
-
-          <div className="celebration-stats">
-            <div className="stat-item">
-              <span className="stat-value">{toArabicNum(hearts)}</span>
-              <span className="stat-label">Hearts Left</span>
-            </div>
-            <div className="stat-divider"></div>
-            <div className="stat-item">
-              <span className="stat-value">١٠٠%</span>
-              <span className="stat-label">Complete</span>
-            </div>
-          </div>
-
-          <button className="btn-celebration" onClick={() => { triggerHaptic(); backToLessons(); }}>
-            Continue Learning <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-          </button>
-        </div>
-      );
-    }
-
-    return (
-      <div className="explorer-shell">
-        <div className="texture-overlay" />
-
-        {/* Quiz Header */}
-        <header className="quiz-explorer-header">
-          <button
-            className="quiz-map-btn"
-            onClick={() => { triggerHaptic(); setShowQuitQuizConfirm(true); }}
-          >
-            <Icon icon="solar:map-bold" className="quiz-map-icon" />
-          </button>
-
-          {/* Journey Progress Bar */}
-          <div className="quiz-journey-progress">
-            <div className="quiz-journey-track">
-              <div
-                className="quiz-journey-fill"
-                style={{ width: `${(currentQuestionIndex / Math.max(questions.length, 1)) * 100}%` }}
-              />
-            </div>
-            <div className="quiz-journey-dots">
-              {questions.map((_, idx) => (
-                <div
-                  key={idx}
-                  className={`quiz-journey-dot ${idx < currentQuestionIndex ? 'completed' : ''} ${idx === currentQuestionIndex ? 'current' : ''}`}
-                >
-                  {idx === currentQuestionIndex && (
-                    <Icon icon="solar:compass-bold" className="quiz-compass-icon" />
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Hearts Display */}
-          <div className="quiz-hearts-display">
-            <Icon icon="solar:heart-bold" className="quiz-heart-icon" />
-            <span className="quiz-hearts-count">{hearts}</span>
-          </div>
-        </header>
-
-        {/* Quit Quiz Confirmation Modal */}
-        {showQuitQuizConfirm && (
-          <div className="modal-overlay">
-            <div className="modal-content">
-              <h3 className="modal-title">Leave Quest?</h3>
-              <p className="text-muted">Are you sure you want to return to home? All progress will be lost.</p>
-              <div className="modal-actions">
-                <button className="btn-outline" style={{ flex: 1 }} onClick={() => { triggerHaptic(); setShowQuitQuizConfirm(false); }}>
-                  Stay
-                </button>
-                <button
-                  className="btn-primary"
-                  style={{ flex: 1, backgroundColor: "var(--red)", boxShadow: "0 4px 0 var(--red-dark)" }}
-                  onClick={() => {
-                    triggerHaptic();
-                    setShowQuitQuizConfirm(false);
-                    backToLessons();
-                  }}
-                >
-                  Leave
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Quiz Main Content */}
-        <main className="quiz-explorer-main">
-          {!quizFinished && currentQuestion && (
-            <div key={currentQuestion.id} className="quiz-question-wrap swipe-in">
-              {/* Question Title */}
-              <div className="quiz-lesson-label">
-                <span>Question {currentQuestionIndex + 1} of {questions.length}</span>
-              </div>
-              <h2 className="quiz-prompt">{currentQuestion.prompt_text}</h2>
-
-              {/* Question Card with Corner Accents - COMMENTED OUT FOR NOW
-              <div className="quiz-question-card">
-                <div className="quiz-card-corner top-left" />
-                <div className="quiz-card-corner top-right" />
-                <div className="quiz-card-corner bottom-left" />
-                <div className="quiz-card-corner bottom-right" />
-
-                <div className="quiz-card-content">
-                  {currentQuestion.options.length > 0 && currentQuestion.options[0].text && (
-                    <p className="quiz-arabic-text" dir="rtl">
-                      {currentQuestion.prompt_arabic || "اختر الجواب الصحيح"}
-                    </p>
-                  )}
-                </div>
-              </div>
-              */}
-
-              {/* Answer Options Grid */}
-              <div className={`quiz-options-grid ${currentQuestion.options.length === 3 ? 'three-options' : ''}`}>
-                {currentQuestion.options.map((opt, optIdx) => {
-                  const isSelected = selectedOptionId === opt.id;
-                  const isCorrect = opt.is_correct;
-
-                  let stateClass = "";
-                  if (!hasAnswered) {
-                    if (isSelected) stateClass = "selected";
-                  } else {
-                    if (isSelected && isCorrect) stateClass = "correct";
-                    else if (isSelected && !isCorrect) stateClass = "wrong";
-                    else if (isCorrect) stateClass = "reveal-correct";
-                  }
-
-                  return (
-                    <button
-                      key={opt.id}
-                      onClick={() => handleOptionClick(opt)}
-                      className={`quiz-option-card ${stateClass}`}
-                      disabled={hasAnswered}
-                      style={{ '--i': optIdx }}
-                    >
-                      <div className="quiz-option-inner">
-                        <span className="quiz-option-text">{opt.text}</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Failure Screen */}
-          {quizFinished && hearts <= 0 && (
-            <div className="quiz-failure-wrap swipe-in">
-              <div className="quiz-failure-icon">
-                <Icon icon="solar:heart-broken-bold" className="quiz-broken-heart" />
-              </div>
-              <h1 className="quiz-failure-title">Out of Hearts</h1>
-              <p className="quiz-failure-subtitle">Don't give up! Review the lesson and try again.</p>
-              <div className="quiz-failure-buttons">
-                <button className="btn-primary" onClick={() => { triggerHaptic(); startQuiz(); }}>
-                  Try Again
-                </button>
-                <button className="btn-outline" onClick={() => { triggerHaptic(); backToLessons(); }}>
-                  Return Home
-                </button>
-              </div>
-            </div>
-          )}
-        </main>
-
-        {/* Bottom Action Bar */}
-        {
-          !quizFinished && currentQuestion && (
-            <footer className="quiz-explorer-footer">
-              {/* Feedback Message */}
-              {hasAnswered && (
-                <div className={`quiz-feedback-bar ${answerResult === 'correct' ? 'success' : 'error'}`}>
-                  <div className="quiz-feedback-icon">
-                    <Icon icon={answerResult === 'correct' ? 'solar:star-rainbow-bold' : 'solar:close-circle-bold'} />
-                  </div>
-                  <div className="quiz-feedback-text">
-                    <h3>{answerResult === 'correct' ? 'أحسنت!' : 'حاول مرة أخرى'}</h3>
-                    <p>{answerResult === 'correct' ? 'Excellent work!' : 'Keep practicing!'}</p>
-                  </div>
-                </div>
-              )}
-
-              {/* Action Buttons */}
-              <div className="quiz-action-buttons">
-                {!hasAnswered && selectedOptionId !== null && (
-                  <button className="quiz-confirm-btn" onClick={handleConfirmAnswer}>
-                    <span>Confirm Answer</span>
-                    <Icon icon="solar:check-read-bold" />
-                  </button>
-                )}
-
-                {hasAnswered && (
-                  <button className="quiz-continue-btn" onClick={() => { triggerHaptic(); goToNextQuestion(); }}>
-                    <span>{currentQuestionIndex === questions.length - 1 ? 'Complete Quest' : 'Continue Journey'}</span>
-                    <Icon icon="solar:arrow-right-linear" />
-                  </button>
-                )}
-              </div>
-            </footer>
-          )
-        }
-      </div >
-    );
-  }
-
-  // ---------- LESSON SCREEN (3+ PHASES) ----------
-
-  if (activeLesson && !quizActive) {
-    const completed = isLessonCompleted(activeLesson.id);
-
-    return (
-      <div className={`explorer-shell ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-        <div className="texture-overlay" />
-        <main className="app-main lesson-route-main" style={{ position: 'relative', zIndex: 10 }}>
-          {lessonPhase === "lesson" && activeLesson.lesson_format === "blocks" && (
-            <button
-              className="story-close-btn"
-              onClick={() => { triggerHaptic(); setShowQuitStoryConfirm(true); }}
-              aria-label="Close story"
-            >
-              <Icon icon="solar:close-circle-bold" className="text-2xl" />
-            </button>
-          )}
-          {lessonPhase === "lesson" && (
-            <div className="lesson-content">
-              {activeLesson.audio_url && (
-                <audio
-                  ref={audioRef}
-                  src={activeLesson.audio_url}
-                  preload="auto"
-                  onError={(e) => {
-                    console.error('Audio load error:', e.target.error?.message || 'unknown', 'code:', e.target.error?.code, 'src:', activeLesson.audio_url?.substring(0, 80));
-                  }}
-                  onTimeUpdate={(e) => {
-                    // Handle paragraph playback - pause at end_time_seconds
-                    if (playingParagraphId && playingParagraphEnd != null) {
-                      if (e.target.currentTime >= playingParagraphEnd) {
-                        e.target.pause();
-                        setAudioPlaying(false);
-                        setPlayingParagraphId(null);
-                        setPlayingParagraphEnd(null);
-                        return;
-                      }
-                    }
-                    // redundant now with RAF polling, but kept for non-blocks if needed
-                    if (
-                      activeLesson.lesson_format !== "blocks" &&
-                      e.target.duration > 0
-                    ) {
-                      setAudioProgress(
-                        (e.target.currentTime / e.target.duration) * 100
-                      );
-                    }
-                  }}
-                  onEnded={() => {
-                    setDialogueFinished(true);
-                    setAudioPlaying(false);
-                    setAudioCompleted(true);
-                    setDialogueAudioStarted(false);
-                    setIsDialogueSlow(false);
-                    if (audioRef.current) audioRef.current.playbackRate = 1.0;
-                    setPlayingParagraphId(null);
-                    setPlayingParagraphEnd(null);
-                    // Add 2-second delay before showing full dialogue for review
-                    setTimeout(() => {
-                      setShowDialogueReview(true);
-                    }, 2000);
-                  }}
-                  style={{ display: "none" }}
-                />
-              )}
-
-              <div className="lesson-scene-header">
-                <div className="scene-ornament"><span className="scene-diamond" /></div>
-                <h1 className="scene-title">{activeLesson.title}</h1>
-                <div className="scene-ornament"><span className="scene-diamond" /></div>
-              </div>
-
-              {activeLesson.description && (
-                <p className="lesson-description">{activeLesson.description}</p>
-              )}
-
-              {activeLesson.audio_url && (
-                (() => {
-                  // Check if this lesson has paragraph or dialogue blocks
-                  const hasParagraphs = lessonBlocks.some(b => b.block_type === "paragraph");
-                  const hasDialogue = lessonBlocks.some(b => b.block_type === "dialogue");
-
-                  // Hide master audio button for paragraph-based lessons (they use tap-to-play)
-                  if (hasParagraphs) return null;
-
-                  // Hide audio button for legacy lessons (non-blocks format) - only show for dialogue lessons
-                  if (activeLesson.lesson_format !== "blocks" || !hasDialogue) return null;
-
-                  // Hide entirely during the 2s post-completion review delay
-                  const inReviewDelay = audioCompleted && !showDialogueReview;
-                  const showControls = !inReviewDelay;
-
-                  // Determine main button label/handler
-                  let mainLabel, mainHandler;
-                  if (audioCompleted && showDialogueReview) {
-                    mainLabel = "Replay audio";
-                    mainHandler = handleStartLessonAudio;
-                  } else if (audioPlaying) {
-                    mainLabel = "Pause";
-                    mainHandler = handlePauseDialogue;
-                  } else if (dialogueAudioStarted) {
-                    mainLabel = "Resume";
-                    mainHandler = handleResumeDialogue;
-                  } else {
-                    mainLabel = "Start lesson audio";
-                    mainHandler = handleStartLessonAudio;
-                  }
-
-                  // Show slow-down toggle whenever dialogue audio is in active playback (playing or paused, not completed)
-                  const showSlowToggle = dialogueAudioStarted && !audioCompleted;
-
-                  // Pick an icon for the primary action
-                  let mainIcon;
-                  if (audioCompleted && showDialogueReview) mainIcon = "solar:restart-bold";
-                  else if (audioPlaying) mainIcon = "solar:pause-bold";
-                  else mainIcon = "solar:play-bold";
-
-                  return (
-                    <div
-                      className={`dialogue-controls-wrap ${showDialogueReview ? 'fade-in' : ''} ${showControls ? '' : 'is-hidden'}`}
-                    >
-                      {showControls && (
-                        <>
-                          <button
-                            className="dlg-btn dlg-btn--primary"
-                            onClick={mainHandler}
-                          >
-                            <Icon icon={mainIcon} className="dlg-btn-icon" />
-                            <span>{mainLabel}</span>
-                          </button>
-                          {showSlowToggle && (
-                            <button
-                              className={`dlg-btn dlg-btn--toggle ${isDialogueSlow ? 'is-active' : ''}`}
-                              onClick={toggleDialogueSpeed}
-                              aria-pressed={isDialogueSlow}
-                              aria-label={isDialogueSlow ? "Set to normal speed" : "Set to slow speed (0.8×)"}
-                            >
-                              <span className="dlg-btn-dot" />
-                              <span>Slow 0.8×</span>
-                            </button>
-                          )}
-                          <button
-                            className={`dlg-btn dlg-btn--toggle ${showDialogueTranslations ? 'is-active' : ''}`}
-                            onClick={() => { triggerHaptic(); setShowDialogueTranslations(v => !v); }}
-                            aria-pressed={showDialogueTranslations}
-                            aria-label={showDialogueTranslations ? "Hide translation" : "Show translation"}
-                          >
-                            <span className="dlg-btn-dot" />
-                            <span>Translation</span>
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  );
-                })()
-              )}
-
-              <section className="section">
-                {activeLesson.lesson_format === "blocks" ? (
-                  loadingBlocks ? (
-                    <p className="muted">Loading dialogue…</p>
-                  ) : (
-                    (() => {
-                      const paragraphBlocks = lessonBlocks
-                        .filter((b) => b.block_type === "paragraph")
-                        .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
-
-                      const dialogueBlocks = lessonBlocks
-                        .filter((b) => b.block_type === "dialogue")
-                        .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
-
-                      const hasParagraphs = paragraphBlocks.length > 0;
-
-                      // PARAGRAPH MODE: Interactive story reader
-                      if (hasParagraphs) {
-                        const lastParagraphId = paragraphBlocks[paragraphBlocks.length - 1]?.id;
-                        const hasClickedLast = clickedParagraphs.has(lastParagraphId);
-
-                        return (
-                          <div className="paragraph-reader">
-                            <div className="dialogue-controls-wrap">
-                              <button
-                                className={`dlg-btn dlg-btn--toggle ${showParagraphTranslations ? 'is-active' : ''}`}
-                                onClick={() => { triggerHaptic(); setShowParagraphTranslations(v => !v); }}
-                                aria-pressed={showParagraphTranslations}
-                                aria-label={showParagraphTranslations ? "Hide translation" : "Show translation"}
-                              >
-                                <span className="dlg-btn-dot" />
-                                <span>Translation</span>
-                              </button>
-                            </div>
-
-                            {/* Instruction Box - fades after first click */}
-                            {!hideInstruction && (
-                              <div className="instruction-box">
-                                <div>Tap any paragraph to hear it read aloud</div>
-                                <div style={{ fontSize: '0.85rem', opacity: 0.8, marginTop: '0.25rem' }}>Tap again to slow down or speed up!</div>
-                              </div>
-                            )}
-
-                            {/* Render paragraph blocks */}
-                            <div className="paragraph-list">
-                              {paragraphBlocks.map((b, idx) => {
-                                const isPlaying = playingParagraphId === b.id;
-                                const wasClicked = clickedParagraphs.has(b.id);
-                                const isThisBlockSlow = isPlaying && isSlowSpeed;
-                                return (
-                                  <div key={b.id} className="paragraph-block-wrap" style={{ '--i': idx }}>
-                                    <div
-                                      className={`paragraph-bubble ${isPlaying ? "paragraph-active" : ""} ${wasClicked ? "paragraph-clicked" : ""}`}
-                                      onClick={() => {
-                                        // Hide instruction on first click
-                                        if (!hideInstruction) {
-                                          setHideInstruction(true);
-                                        }
-                                        // Track this paragraph as clicked
-                                        setClickedParagraphs(prev => new Set([...prev, b.id]));
-                                        handleParagraphClick(b);
-                                      }}
-                                      role="button"
-                                      tabIndex={0}
-                                      onKeyDown={(e) => {
-                                        if (e.key === "Enter" || e.key === " ") {
-                                          if (!hideInstruction) {
-                                            setHideInstruction(true);
-                                          }
-                                          setClickedParagraphs(prev => new Set([...prev, b.id]));
-                                          handleParagraphClick(b);
-                                        }
-                                      }}
-                                    >
-                                      {/* Audio indicator on the left */}
-                                      <div className="paragraph-audio-indicator">
-                                        {isPlaying ? (
-                                          isThisBlockSlow ? (
-                                            <span className="audio-playing-icon" style={{ fontSize: '0.9rem' }}>🐢</span>
-                                          ) : (
-                                            <div className="sound-bars">
-                                              <span /><span /><span />
-                                            </div>
-                                          )
-                                        ) : (
-                                          <svg className="play-icon-svg" viewBox="0 0 24 24" fill="currentColor">
-                                            <path d="M8 5v14l11-7z" />
-                                          </svg>
-                                        )}
-                                      </div>
-                                      <div className="paragraph-content">
-                                        <div className="paragraph-text" dir="rtl">
-                                          {b.text_ar}
-                                        </div>
-                                        {showParagraphTranslations && b.text_en && (
-                                          <div className="paragraph-translation">
-                                            {b.text_en}
-                                          </div>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-
-                            {/* Proceed button - enabled after last paragraph clicked */}
-                            <div style={{ marginTop: "1.5rem" }}>
-                              <button
-                                className={`btn-primary ${!hasClickedLast ? "btn-disabled" : ""}`}
-                                onClick={() => { triggerHaptic(); setLessonPhase(grammarNotes.length > 0 ? "intro_grammar" : "intro_vocab"); }}
-                                disabled={!hasClickedLast}
-                              >
-                                Proceed <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      }
-
-                      // DIALOGUE MODE: Chat bubbles with avatars
-                      const visibleDialogue = dialogueBlocks.slice(0, revealedCount);
-                      const visibleLines = (audioPlaying && !dialogueFinished)
-                        ? visibleDialogue.slice(-1)
-                        : showDialogueReview ? visibleDialogue : visibleDialogue.slice(-1);
-
-                      return (
-                        <div
-                          ref={convoScrollRef}
-                          className={`convo-area ${!dialogueFinished && audioPlaying ? "playback-mode" : showDialogueReview ? "list-mode" : "playback-mode"}`}
-                        >
-                          {visibleLines.map((b, idx) => {
-                            const speaker = b.speakers;
-                            const sideClass =
-                              speaker?.bubble_side === "right"
-                                ? "bubble-right"
-                                : "bubble-left";
-
-                            return (
-                              <div key={b.id} className="dialogue-block-wrap" style={{ '--i': idx }}>
-                                <div
-                                  className={`bubble-row ${sideClass}`}
-                                >
-                                  <div className="avatar">
-                                    {speaker?.avatar_url ? (
-                                      <img
-                                        src={speaker.avatar_url}
-                                        alt={speaker?.display_name_ar || "Speaker"}
-                                        className="avatar-img"
-                                      />
-                                    ) : (
-                                      <span className="avatar-fallback">
-                                        {speaker?.display_name_ar?.[0] || "؟"}
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  <div className="bubble-stack">
-                                    {speaker?.display_name_ar && (
-                                      <div className="speaker-name">{speaker.display_name_ar}</div>
-                                    )}
-                                    <div className="bubble">
-                                      <div className="bubble-text" dir="rtl">
-                                        {b.text_ar}
-                                      </div>
-                                      {showDialogueTranslations && b.text_en && (
-                                        <div className="bubble-translation">
-                                          {b.text_en}
-                                        </div>
-                                      )}
-                                    </div>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()
-                  )
-                ) : (
-                  <div className="arabic-box">
-                    {activeLesson.transcript_ar || "لا يوجد نص عربي بعد"}
-                  </div>
-                )}
-              </section>
-
-
-
-              {
-                activeLesson.notes && (
-                  <section className="section">
-                    <h3 className="section-subtitle">Notes</h3>
-                    <p className="notes-text">{activeLesson.notes}</p>
-                  </section>
-                )
-              }
-
-              <div
-                className={showDialogueReview ? 'fade-in' : ''}
-                style={{
-                  marginTop: "1.5rem",
-                  paddingBottom: "2.5rem",
-                  minHeight: "60px",
-                  opacity: showDialogueReview || !audioCompleted ? 1 : 0,
-                  transition: 'opacity 0.5s ease',
-                }}
-              >
-                {(() => {
-                  // Check if this is a paragraph-based lesson (they have their own proceed button)
-                  const hasParagraphs = lessonBlocks.some(b => b.block_type === "paragraph");
-                  const hasDialogue = lessonBlocks.some(b => b.block_type === "dialogue");
-
-                  // Don't show this bottom proceed button for paragraph lessons
-                  if (hasParagraphs) return null;
-
-                  // For dialogue lessons: only show proceed after showDialogueReview
-                  if (hasDialogue && audioCompleted && !showDialogueReview) return null;
-
-                  if (!activeLesson.audio_url || audioCompleted) {
-                    return (
-                      <button
-                        className="btn-primary"
-                        onClick={() => { triggerHaptic(); setLessonPhase(grammarNotes.length > 0 ? "intro_grammar" : "intro_vocab"); }}
-                      >
-                        Proceed <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-                      </button>
-                    );
-                  }
-
-                  // Show audio progress bar if audio is playing
-                  if (activeLesson.audio_url && !audioCompleted) {
-                    return (
-                      <div className="audio-progress-fixed">
-                        <div
-                          className="audio-progress-fill-fixed"
-                          style={{ width: `${audioProgress}%` }}
-                        />
-                      </div>
-                    );
-                  }
-
-                  return null;
-                })()}
-              </div>
-            </div >
-          )
-          }
-
-          {/* PHASE: TRANSITION TO GRAMMAR */}
-          {
-            lessonPhase === "intro_grammar" && (
-              <div className="no-scroll-container transition-screen swipe-in">
-                <div className="transition-screen-media">
-                  <img src="/images/explanation-icon.webp" alt="Story" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                </div>
-                <div className="transition-screen-copy">
-                  <h1 className="page-title" style={{ marginTop: '2.5rem', marginBottom: '0.5rem' }}>Story Explanation</h1>
-                  <p className="page-subtitle">Let's have a look at the story content in more detail!</p>
-                </div>
-                <footer className="sticky-footer">
-                  <button className="btn-primary" onClick={() => { triggerHaptic(); setLessonPhase("grammar"); }}>
-                    Continue
-                  </button>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE: GRAMMAR SPOTLIGHT CAROUSEL (No Scrolling) */}
-          {
-            lessonPhase === "grammar" && grammarNotes.length > 0 && (
-              <div className="vocab-fullscreen no-scroll-container swipe-in">
-                <header className="fixed-header" style={{ justifyContent: 'space-between', paddingTop: '0.5rem' }}>
-                  <span
-                    style={{ fontSize: '1.5rem', cursor: 'pointer', padding: '0.5rem' }}
-                    onClick={() => { triggerHaptic(); setLessonPhase("lesson"); }}
-                  >
-                    <MdArrowBackIosNew />
-                  </span>
-                  <h2 className="grammar-title-text" style={{ margin: 0, fontSize: '1.25rem' }}>{grammarNotes[grammarIndex].title}</h2>
-                </header>
-
-                <div key={grammarIndex} className="carousel-content-area fade-in">
-                  <div className="explanation-bubble" style={{ fontSize: '1.1rem', padding: '1.25rem', lineHeight: '1.7' }}>
-                    {grammarNotes[grammarIndex].content_en}
-                  </div>
-
-                  <div className="arabic-box spotlight-arabic" style={{ borderLeft: '5px solid var(--blue)', padding: '1.5rem' }}>
-                    {grammarNotes[grammarIndex].content_ar}
-                  </div>
-                </div>
-
-                <footer className="sticky-footer">
-                  <div className="lesson-action-row">
-                    <button
-                      className="btn-nav-arrow"
-                      onClick={() => { if (grammarIndex > 0) { triggerHaptic(); setGrammarIndex(i => i - 1); } }}
-                      disabled={grammarIndex === 0}
-                      style={{ opacity: grammarIndex === 0 ? 0.3 : 1 }}
-                    >
-                      <MdArrowBackIosNew />
-                    </button>
-                    <button
-                      className="btn-primary"
-                      style={{ flex: 1 }}
-                      onClick={(e) => { e.stopPropagation(); triggerHaptic(); speakArabic(grammarNotes[grammarIndex].content_ar); }}
-                      disabled={!grammarNotes[grammarIndex].content_ar}
-                      aria-label="Listen"
-                    >
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style={{ display: 'block', margin: '0 auto' }}><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0014 8.5v7a4.49 4.49 0 002.5-3.5zM14 3.23v2.06a6.5 6.5 0 010 13.42v2.06A8.5 8.5 0 0014 3.23z" /></svg>
-                    </button>
-                    <button
-                      className="btn-nav-arrow"
-                      onClick={() => {
-                        triggerHaptic();
-                        if (grammarIndex === grammarNotes.length - 1) {
-                          setLessonPhase("intro_vocab");
-                        } else {
-                          setGrammarIndex(i => i + 1);
-                        }
-                      }}
-                    >
-                      <MdArrowForwardIos />
-                    </button>
-                  </div>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE: TRANSITION TO VOCAB */}
-          {
-            lessonPhase === "intro_vocab" && (
-              <div className="no-scroll-container transition-screen swipe-in">
-                <div className="transition-screen-media">
-                  <img src="/images/vocab-book.webp" alt="Vocabulary" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                </div>
-                <div className="transition-screen-copy">
-                  <h1 className="page-title" style={{ marginTop: '2.5rem', marginBottom: '0.5rem' }}>New Words</h1>
-                  <p className="page-subtitle">Let's take a look at the new words we have learnt!</p>
-                </div>
-                <footer className="sticky-footer">
-                  <button className="btn-primary" onClick={() => { triggerHaptic(); setLessonPhase("vocab"); }}>
-                    Continue
-                  </button>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE 2: VOCAB CAROUSEL */}
-          {
-            lessonPhase === "vocab" && (
-              <div className="vocab-fullscreen no-scroll-container swipe-in">
-                {/* Header with back arrow and lesson title */}
-                <header className="fixed-header" style={{ justifyContent: 'space-between', paddingTop: '0.5rem' }}>
-                  <span
-                    style={{ fontSize: '1.5rem', cursor: 'pointer', padding: '0.5rem' }}
-                    onClick={() => { triggerHaptic(); setLessonPhase("lesson"); }}
-                  >
-                    <MdArrowBackIosNew />
-                  </span>
-                  <div className="lesson-title-badge">{activeLesson.title}</div>
-                </header>
-
-                {vocabItems.length === 0 ? (
-                  <div className="center-content">
-                    <p className="muted">No vocabulary added yet for this lesson.</p>
-                    <button
-                      className="btn-primary"
-                      onClick={() => { triggerHaptic(); setLessonPhase("intro_drills"); }}
-                    >
-                      Continue
-                    </button>
-                  </div>
-                ) : (
-                  (() => {
-                    const item = vocabItems[vocabIndex];
-                    return (
-                      <div key={vocabIndex} className="carousel-content-area fade-in">
-                        <div className="vocab-card" style={{ direction: "rtl" }}>
-                          <span className="explorer-card-corner top-left"></span>
-                          <span className="explorer-card-corner top-right"></span>
-                          <span className="explorer-card-corner bottom-left"></span>
-                          <span className="explorer-card-corner bottom-right"></span>
-                          <div className="vocab-text-main">
-                            {item.arabic}
-                            {item.note && (
-                              <span
-                                style={{
-                                  display: "block",
-                                  fontSize: "0.9rem",
-                                  marginTop: "0.5rem",
-                                  color: "var(--muted-foreground)",
-                                }}
-                              >
-                                [{item.note}]
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="vocab-card">
-                          <span className="explorer-card-corner top-left"></span>
-                          <span className="explorer-card-corner top-right"></span>
-                          <span className="explorer-card-corner bottom-left"></span>
-                          <span className="explorer-card-corner bottom-right"></span>
-                          <div className="vocab-text-main">{item.english}</div>
-                        </div>
-                      </div>
-                    );
-                  })()
-                )}
-
-                {/* Footer with left/right arrows and continue button */}
-                {vocabItems.length > 0 && (
-                  <footer className="sticky-footer">
-                    <div className="lesson-action-row">
-                      <button
-                        className="btn-nav-arrow"
-                        onClick={() => { if (vocabIndex > 0) { triggerHaptic(); setVocabIndex(i => i - 1); } }}
-                        disabled={vocabIndex === 0}
-                        style={{ opacity: vocabIndex === 0 ? 0.3 : 1 }}
-                      >
-                        <MdArrowBackIosNew />
-                      </button>
-                      <button
-                        className="btn-primary"
-                        style={{ flex: 1 }}
-                        onClick={(e) => { e.stopPropagation(); triggerHaptic(); speakArabic(vocabItems[vocabIndex].arabic); }}
-                        aria-label="Listen"
-                      >
-                        <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style={{ display: 'block', margin: '0 auto' }}><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0014 8.5v7a4.49 4.49 0 002.5-3.5zM14 3.23v2.06a6.5 6.5 0 010 13.42v2.06A8.5 8.5 0 0014 3.23z" /></svg>
-                      </button>
-                      <button
-                        className="btn-nav-arrow"
-                        onClick={() => {
-                          triggerHaptic();
-                          if (vocabIndex === vocabItems.length - 1) {
-                            // After vocab, go to speaking if exercises exist, otherwise intro_drills
-                            if (speakingExercises.length > 0) {
-                              setLessonPhase("speaking");
-                            } else {
-                              setLessonPhase("intro_drills");
-                            }
-                          } else {
-                            setVocabIndex(i => i + 1);
-                          }
-                        }}
-                      >
-                        <MdArrowForwardIos />
-                      </button>
-                    </div>
-                  </footer>
-                )}
-              </div>
-            )
-          }
-
-          {/* PHASE: SPEAKING PRACTICE */}
-          {
-            lessonPhase === "speaking" && (
-              <div className="speaking-practice no-scroll-container swipe-in">
-                <div className="speaking-practice-body">
-                  <h2 style={{ marginBottom: '1rem' }}>Speaking Practice</h2>
-
-                  <p dir="rtl" style={{ fontSize: '1.5rem', fontWeight: 700, lineHeight: 1.8, margin: 0 }}>
-                    {speakingExercises[0]?.prompt_ar}
-                  </p>
-
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', minHeight: '140px', justifyContent: 'center', width: '100%' }}>
-                    {isCheckingAnswer ? (
-                      <>
-                        <div className="checking-answer-container">
-                          <div className="checking-answer-pulse"></div>
-                          <div className="checking-answer-icon">🎧</div>
-                        </div>
-                        <p className="checking-answer-text">
-                          Checking your answer<span className="checking-dots"></span>
-                        </p>
-                      </>
-                    ) : (
-                      <button
-                        className="btn-primary"
-                        onClick={() => { triggerHaptic(); if (isRecording) stopRecording(); else startRecording(); }}
-                        style={{ maxWidth: 320, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}
-                        disabled={isCheckingAnswer}
-                      >
-                        <Icon icon={isRecording ? "solar:stop-bold" : "solar:microphone-bold"} style={{ fontSize: '1.2em' }} />
-                        {isRecording ? "Stop recording" : "Start recording"}
-                      </button>
-                    )}
-                  </div>
-
-                  {speechError && (
-                    <p style={{ color: 'red', margin: 0 }}>
-                      {speechError}
-                    </p>
-                  )}
-
-                  {speechFeedback && (
-                    <div style={{
-                      width: '100%',
-                      marginTop: 4,
-                      padding: '16px 24px',
-                      borderRadius: 12,
-                      background: speechFeedback.includes('Good') ? 'rgba(34, 197, 94, 0.15)'
-                        : speechFeedback.includes('Almost') ? 'rgba(251, 191, 36, 0.15)'
-                          : 'rgba(239, 68, 68, 0.15)',
-                      border: `2px solid ${speechFeedback.includes('Good') ? '#22c55e'
-                        : speechFeedback.includes('Almost') ? '#fbbf24'
-                          : '#ef4444'
-                        }`
-                    }}>
-                      <div style={{
-                        fontSize: '1.5rem',
-                        fontWeight: 700,
-                        color: speechFeedback.includes('Good') ? '#22c55e'
-                          : speechFeedback.includes('Almost') ? '#fbbf24'
-                            : '#ef4444'
-                      }}>
-                        {speechFeedback}
-                      </div>
-                      {spokenText && (
-                        <div dir="rtl" style={{
-                          marginTop: 12,
-                          fontSize: '1.1rem',
-                          color: 'var(--text-secondary)',
-                          fontStyle: 'italic'
-                        }}>
-                          You said: "{spokenText}"
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {isRecording && (
-                    <div style={{ color: 'var(--text-secondary)' }}>
-                      🔴 Recording...
-                    </div>
-                  )}
-                </div>
-
-                <footer className="sticky-footer">
-                  <button
-                    className="btn-outline"
-                    onClick={() => { triggerHaptic(); setLessonPhase('intro_drills'); }}
-                  >
-                    Continue
-                  </button>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE: TRANSITION TO DRILLS */}
-          {
-            lessonPhase === "intro_drills" && (
-              <div className="no-scroll-container transition-screen swipe-in">
-                <div className="transition-screen-media">
-                  <img src="/images/sentence-practice.webp" alt="Sentence Practice" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                </div>
-                <div className="transition-screen-copy">
-                  <h1 className="page-title" style={{ marginTop: '2.5rem', marginBottom: '0.5rem' }}>Sentence Practice</h1>
-                  <p className="page-subtitle">Let's look at some ways of using these words in sentences!</p>
-                </div>
-                <footer className="sticky-footer">
-                  <button className="btn-primary" onClick={() => { triggerHaptic(); setLessonPhase("explain"); }}>
-                    Continue
-                  </button>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE 3: USAGE DRILLS (Carousel Mode) */}
-          {
-            lessonPhase === "explain" && explanations.length > 0 && (
-              <div className="no-scroll-container swipe-in">
-                {/* Header with back arrow and lesson title */}
-                <header className="fixed-header" style={{ justifyContent: 'space-between', paddingTop: '0.5rem' }}>
-                  <span
-                    style={{ fontSize: '1.5rem', cursor: 'pointer', padding: '0.5rem' }}
-                    onClick={() => { triggerHaptic(); setLessonPhase("lesson"); }}
-                  >
-                    <MdArrowBackIosNew />
-                  </span>
-                  <div className="lesson-title-badge">{activeLesson.title}</div>
-                </header>
-
-                <div key={explanationIndex} className="carousel-content-area fade-in">
-                  <div className="arabic-box spotlight-arabic" dir="rtl" style={{ fontSize: '2rem' }}>
-                    {explanations[explanationIndex].arabic_sentence}
-                  </div>
-
-                  <div className="explanation-bubble" style={{ borderLeft: '4px solid var(--chart-3)' }}>
-                    {explanations[explanationIndex].english_sentence}
-                  </div>
-                </div>
-
-                <footer className="sticky-footer">
-                  <div className="lesson-action-row">
-                    <button
-                      className="btn-nav-arrow"
-                      onClick={() => { if (explanationIndex > 0) { triggerHaptic(); setExplanationIndex(i => i - 1); } }}
-                      disabled={explanationIndex === 0}
-                      style={{ opacity: explanationIndex === 0 ? 0.3 : 1 }}
-                    >
-                      <MdArrowBackIosNew />
-                    </button>
-                    <button
-                      className="btn-primary"
-                      style={{ flex: 1 }}
-                      onClick={(e) => { e.stopPropagation(); triggerHaptic(); speakArabic(explanations[explanationIndex].arabic_sentence); }}
-                      aria-label="Listen"
-                    >
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style={{ display: 'block', margin: '0 auto' }}><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0014 8.5v7a4.49 4.49 0 002.5-3.5zM14 3.23v2.06a6.5 6.5 0 010 13.42v2.06A8.5 8.5 0 0014 3.23z" /></svg>
-                    </button>
-                    <button
-                      className="btn-nav-arrow"
-                      onClick={() => {
-                        triggerHaptic();
-                        if (explanationIndex === explanations.length - 1) {
-                          setLessonPhase("relisten");
-                          setAudioCompleted(false);
-                          setAudioProgress(0);
-                        } else {
-                          setExplanationIndex(i => i + 1);
-                        }
-                      }}
-                    >
-                      <MdArrowForwardIos />
-                    </button>
-                  </div>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE 4: RELISTEN */}
-          {
-            lessonPhase === "relisten" && (
-              <div className="relisten-screen swipe-in">
-                <div className="relisten-content">
-                  <div className="relisten-ornament">
-                    <span className="relisten-ornament-diamond" />
-                  </div>
-
-                  <div className="relisten-icon-container">
-                    <img src="/clemency-icon.png" alt="Ihya Institute" className="relisten-icon" />
-                    <div className="relisten-icon-ring" />
-                  </div>
-
-                  <h1 className="relisten-title">
-                    Let's have another listen
-                  </h1>
-                  <p className="relisten-subtitle">
-                    Listen again without the text — trust your ears!
-                  </p>
-
-                  {activeLesson.audio_url && (
-                    <>
-                      <audio
-                        ref={audioRef}
-                        src={activeLesson.audio_url}
-                        preload="auto"
-                        onError={(e) => {
-                          console.error('Relisten audio load error:', e.target.error?.message || 'unknown', 'code:', e.target.error?.code);
-                        }}
-                        onTimeUpdate={(e) => {
-                          if (activeLesson.lesson_format !== "blocks" && e.target.duration > 0) {
-                            setAudioProgress(
-                              (e.target.currentTime / e.target.duration) * 100
-                            );
-                          }
-                        }}
-                        onEnded={() => {
-                          setDialogueFinished(true);
-                          setAudioPlaying(false);
-                          setAudioCompleted(true);
-                        }}
-                        style={{ display: "none" }}
-                      />
-
-                      <div className="relisten-player">
-                        {/* Pulse rings when audio is playing */}
-                        {audioPlaying && (
-                          <>
-                            <div className="play-ring play-ring-1" />
-                            <div className="play-ring play-ring-2" />
-                            <div className="play-ring play-ring-3" />
-                          </>
-                        )}
-
-                        {/* Circular progress ring */}
-                        {!audioCompleted && (
-                          <svg className="circular-progress" viewBox="0 0 100 100">
-                            <circle className="progress-track" cx="50" cy="50" r="46" />
-                            <circle
-                              className="progress-fill"
-                              cx="50" cy="50" r="46"
-                              strokeDasharray={2 * Math.PI * 46}
-                              strokeDashoffset={(1 - audioProgress / 100) * 2 * Math.PI * 46}
-                              transform="rotate(-90 50 50)"
-                            />
-                          </svg>
-                        )}
-
-                        <button
-                          className="btn-play-large"
-                          onClick={() => {
-                            if (!activeLesson?.audio_url || !audioRef.current) return;
-                            triggerHaptic();
-                            const el = audioRef.current;
-                            try { el.pause(); } catch (_) {}
-                            setAudioProgress(0);
-                            setAudioCompleted(false);
-                            const attemptPlay = () => {
-                              try { el.currentTime = 0; } catch (_) {}
-                              el.play()
-                                .then(() => {
-                                  setAudioPlaying(true);
-                                  setAudioCompleted(false);
-                                })
-                                .catch((err) => {
-                                  console.warn("Relisten play failed, reloading:", err);
-                                  el.src = activeLesson.audio_url;
-                                  el.load();
-                                  const onReady = () => {
-                                    el.removeEventListener("canplaythrough", onReady);
-                                    try { el.currentTime = 0; } catch (_) {}
-                                    el.play()
-                                      .then(() => {
-                                        setAudioPlaying(true);
-                                        setAudioCompleted(false);
-                                      })
-                                      .catch((e2) => console.error("Relisten retry failed:", e2));
-                                  };
-                                  el.addEventListener("canplaythrough", onReady, { once: true });
-                                });
-                            };
-                            if (el.ended || el.readyState < 2) {
-                              el.src = activeLesson.audio_url;
-                              el.load();
-                              const onReady = () => {
-                                el.removeEventListener("canplaythrough", onReady);
-                                attemptPlay();
-                              };
-                              el.addEventListener("canplaythrough", onReady, { once: true });
-                            } else {
-                              attemptPlay();
-                            }
-                          }}
-                          disabled={audioPlaying}
-                        >
-                          {audioPlaying ? (
-                            <div className="play-sound-bars">
-                              <span /><span /><span /><span /><span />
-                            </div>
-                          ) : (
-                            <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
-                              <path d="M8 5v14l11-7z" />
-                            </svg>
-                          )}
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                <footer className="sticky-footer relisten-footer">
-                  <button
-                    className={`btn-primary ${audioCompleted ? '' : 'action-slot-hidden'}`}
-                    onClick={() => { triggerHaptic(); setLessonPhase("pre_quiz"); }}
-                  >
-                    Continue to Quiz <MdArrowForwardIos style={{ display: 'inline', verticalAlign: 'middle', fontSize: '0.8em' }} />
-                  </button>
-                  <button
-                    className={audioCompleted ? "btn-outline" : "btn-primary"}
-                    onClick={() => { triggerHaptic(); setLessonPhase("pre_quiz"); }}
-                  >
-                    Skip to Quiz
-                  </button>
-                </footer>
-              </div>
-            )
-          }
-
-          {/* PHASE 5: PRE-QUIZ */}
-          {
-            lessonPhase === "pre_quiz" && (
-              <div className="pre-quiz-screen swipe-in">
-                <div className="quiz-frame">
-                  <div className="quiz-frame-ring" />
-                  <div className="quiz-frame-ring-inner" />
-                  <span className="quiz-frame-corner" />
-                  <span className="quiz-frame-corner" />
-                  <span className="quiz-frame-corner" />
-                  <span className="quiz-frame-corner" />
-                  <span className="quiz-ready-text" dir="rtl">مُستَعِد؟</span>
-                </div>
-
-                <div className="quiz-ornament">
-                  <span className="quiz-ornament-diamond" />
-                </div>
-
-                <p className="quiz-subtitle">Take the quiz to complete this lesson!</p>
-
-                <button
-                  className="btn-start-quiz"
-                  onClick={() => { triggerHaptic(); startQuiz(); }}
-                  disabled={questions.length === 0}
-                >
-                  {questions.length === 0 ? "No questions loaded" : "ابدأ"}
-                </button>
-              </div>
-            )
-          }
-
-          {/* EXIT CONFIRMATION MODAL */}
-          {
-            showExitModal && (
-              <div style={{ position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)' }}>
-                <div style={{ background: 'var(--card)', border: '1px solid var(--border)', borderRadius: '1.5rem', padding: '2rem', maxWidth: '320px', width: '90%', textAlign: 'center' }}>
-                  <div style={{ fontSize: '2rem', marginBottom: '0.75rem' }}>🚪</div>
-                  <h3 style={{ fontWeight: 700, fontSize: '1.1rem', marginBottom: '0.5rem', color: 'var(--foreground)' }}>Leave this lesson?</h3>
-                  <p style={{ fontSize: '0.85rem', color: 'var(--muted-foreground)', marginBottom: '1.5rem' }}>Your progress won't be saved.</p>
-                  <div style={{ display: 'flex', gap: '0.75rem' }}>
-                    <button
-                      style={{ flex: 1, padding: '0.875rem', borderRadius: '1rem', background: 'var(--muted)', border: '1px solid var(--border)', color: 'var(--foreground)', fontWeight: 700, fontSize: '0.9rem', cursor: 'pointer' }}
-                      onClick={() => {
-                        triggerHaptic();
-                        setShowExitModal(false);
-                        if (audioRef.current && !audioCompleted) {
-                          audioRef.current.play().then(() => {
-                            setAudioPlaying(true);
-                          }).catch(e => console.error("Resume failed", e));
-                        }
-                      }}
-                    >
-                      Stay
-                    </button>
-                    <button
-                      style={{ flex: 1, padding: '0.875rem', borderRadius: '1rem', background: 'var(--destructive)', border: 'none', color: 'white', fontWeight: 700, fontSize: '0.9rem', cursor: 'pointer' }}
-                      onClick={() => {
-                        triggerHaptic();
-                        setShowExitModal(false);
-                        backToLessons();
-                      }}
-                    >
-                      Leave
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )
-          }
-
-          {/* Quit Story Confirmation Modal */}
-          {showQuitStoryConfirm && (
-            <div className="modal-overlay">
-              <div className="modal-content">
-                <h3 className="modal-title">Leave Story?</h3>
-                <p className="text-muted">Are you sure you want to return to home? Your progress in this story will be lost.</p>
-                <div className="modal-actions">
-                  <button className="btn-outline" style={{ flex: 1 }} onClick={() => { triggerHaptic(); setShowQuitStoryConfirm(false); }}>
-                    Stay
-                  </button>
-                  <button
-                    className="btn-primary"
-                    style={{ flex: 1, backgroundColor: "var(--red)", boxShadow: "0 4px 0 var(--red-dark)" }}
-                    onClick={() => {
-                      triggerHaptic();
-                      setShowQuitStoryConfirm(false);
-                      backToLessons();
-                    }}
-                  >
-                    Leave
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Global Transition Overlay */}
-          {
-            transitioning && (
-              <div className="transition-overlay">
-                <div className="transition-card">
-                  <Leapfrog size="40" speed="2.5" color="#8b5cf6" />
-                </div>
-              </div>
-            )
-          }
-        </main >
-      </div >
-    );
-  }
-
-  // ---------- MAIN SCREEN: STAGES + LESSONS ----------
 
   return (
-    <div className={`explorer-shell ${transitionDirection === 'back' ? 'page-transition-back' : 'page-transition'}`}>
-      {/* Aged paper texture overlay */}
-      <div className="texture-overlay" />
-
-      {/* Explorer Header */}
-      <header className="explorer-region-header">
-        <div className="explorer-region-header-content">
-          <button
-            className="explorer-back-btn"
-            onClick={() => { triggerHaptic(); setTransitionDirection("back"); setPracticeMode(null); }}
-          >
-            <span className="explorer-back-icon">◀</span>
-          </button>
-          <div className="explorer-region-title-wrap">
-            <h1 className="explorer-region-title">📚 المراحل</h1>
-            <p className="explorer-region-subtitle">Book Lessons</p>
-          </div>
-        </div>
-
-        {/* Progress bar */}
-        {allLessons.length > 0 && (
-          <div className="explorer-progress-wrap">
-            <div className="explorer-progress-bar">
-              <div
-                className="explorer-progress-fill"
-                style={{ width: `${(lessonProgress.filter(p => p.hearts_left > 0).length / Math.max(allLessons.length, 1)) * 100}%` }}
-              />
-            </div>
-            <span className="explorer-progress-text">
-              {lessonProgress.filter(p => p.hearts_left > 0).length}/{allLessons.length} lessons completed
-            </span>
-          </div>
-        )}
-      </header>
-
-      {/* Main Content */}
-      <main className="explorer-region-main">
-        <div className="explorer-region-content">
-          {loadingStages ? (
-            <div className="explorer-loading">
-              <Leapfrog size="40" speed="2.5" color="var(--primary)" />
-              <p>Loading stages...</p>
-            </div>
-          ) : stages.length === 0 ? (
-            <div className="explorer-empty">
-              <Icon icon="solar:map-point-wave-bold" className="explorer-empty-icon" />
-              <p>No stages found</p>
-            </div>
-          ) : (
-              <div className="explorer-stages">
-              {stages.map((stage, index) => {
-                const { completed, total, percent } = getStageProgress(stage.id);
-                const isSelected = selectedStage === stage.id;
-                const isCompleted = percent === 100;
-                const isLocked = !isStageUnlocked(stage.id);
-
-                return (
-                  <div key={stage.id} className="explorer-stage-wrap">
-                    {/* Stage Card */}
-                    <button
-                      onClick={() => { if (!isLocked) { triggerHaptic(); loadLessons(stage.id); } }}
-                      className={`explorer-stage-card ${isSelected ? 'selected' : ''} ${isCompleted ? 'completed' : ''} ${isLocked ? 'locked' : ''}`}
-                      disabled={isLocked}
-                    >
-                      <div className="explorer-stage-icon-wrap">
-                        {isCompleted ? (
-                          <Icon icon="solar:check-circle-bold" className="explorer-stage-icon completed" />
-                        ) : isLocked ? (
-                          <Icon icon="solar:lock-keyhole-bold" className="explorer-stage-icon locked" />
-                        ) : isSelected ? (
-                          <Icon icon="solar:compass-bold" className="explorer-stage-icon active" />
-                        ) : (
-                          <Icon icon="solar:map-point-bold" className="explorer-stage-icon" />
-                        )}
-                      </div>
-                      <div className="explorer-stage-info">
-                        <h3 className="explorer-stage-name">{stage.name || "Stage"}</h3>
-                        <p className="explorer-stage-desc">{stage.description}</p>
-                        {total > 0 && (
-                          <div className="explorer-stage-progress">
-                            <div className="explorer-stage-progress-bar">
-                              <div className="explorer-stage-progress-fill" style={{ width: `${percent}%` }} />
-                            </div>
-                            <span className="explorer-stage-progress-text">{completed}/{total}</span>
-                          </div>
-                        )}
-                      </div>
-                      {!isLocked && (
-                        <div className="explorer-stage-arrow">
-                          <Icon icon="solar:alt-arrow-down-linear" className={isSelected ? 'rotated' : ''} />
-                        </div>
-                      )}
-                    </button>
-
-                    {/* Lessons List */}
-                    {isSelected && (
-                      <div className="explorer-lessons-wrap">
-                        {loadingLessons ? (
-                          <div className="explorer-lessons-loading">
-                            <Leapfrog size="30" speed="2.5" color="var(--primary)" />
-                          </div>
-                        ) : lessons.length === 0 ? (
-                          <p className="explorer-lessons-empty">No lessons found</p>
-                        ) : (
-                          <div className="explorer-lessons-list">
-                            {lessons.map((lesson, lessonIndex) => {
-                              const lessonCompleted = isLessonCompleted(lesson.id);
-                              const isActive = isLessonUnlocked(lessons, lessonIndex, stage.id);
-
-                              return (
-                                <button
-                                  key={lesson.id}
-                                  onClick={() => { if (isActive) { triggerHaptic(); openLesson(lesson); } }}
-                                  className={`explorer-lesson-card ${lessonCompleted ? 'completed' : ''} ${!isActive ? 'locked' : ''}`}
-                                  disabled={!isActive}
-                                >
-                                  <div className="explorer-lesson-status">
-                                    {lessonCompleted ? (
-                                      <Icon icon="solar:check-circle-bold" className="explorer-lesson-check" />
-                                    ) : !isActive ? (
-                                      <Icon icon="solar:lock-keyhole-bold" className="explorer-lesson-lock" />
-                                    ) : (
-                                      <div className="explorer-lesson-dot" />
-                                    )}
-                                  </div>
-                                  <div className="explorer-lesson-info">
-                                    <h4 className="explorer-lesson-title">{lesson.title}</h4>
-                                    <p className="explorer-lesson-desc">{lesson.description}</p>
-                                  </div>
-                                  {isActive && !lessonCompleted && (
-                                    <div className="explorer-lesson-play">
-                                      <Icon icon="solar:play-bold" />
-                                    </div>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </main>
-
-      {/* Global Transition Overlay */}
-      {transitioning && (
-        <div className="transition-overlay">
-          <div className="transition-card">
-            <Leapfrog size="40" speed="2.5" color="var(--primary)" />
-          </div>
-        </div>
-      )}
-
-      {/* NEW: Android Back Exit Bottom Sheet */}
-      {showExitSheet && (
-        <div className="exit-sheet-overlay" onClick={() => setShowExitSheet(false)}>
-          <div
-            className="exit-sheet-content"
-            onClick={(e) => e.stopPropagation()}
-            style={{ animation: "slideUpSheet 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards" }}
-          >
-            <div className="exit-sheet-handle"></div>
-            <h2 className="exit-sheet-title">Are you sure you want to leave?</h2>
-            <p className="exit-sheet-subtitle">Any unsaved progress may be lost.</p>
-            <div className="exit-sheet-actions">
-              <button
-                className="btn-primary"
-                style={{ flex: 1, backgroundColor: 'var(--muted)', color: 'var(--foreground)', boxShadow: 'none' }}
-                onClick={() => { triggerHaptic(); setShowExitSheet(false); }}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn-primary"
-                style={{ flex: 1, backgroundColor: 'var(--destructive)', boxShadow: 'none' }}
-                onClick={() => { triggerHaptic(); CapacitorApp.exitApp(); }}
-              >
-                Exit App
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+    <>
+      {renderScreen()}
+      {user && !forceUpdate && !showSplash && renderOverlays()}
+    </>
   );
 }
 
