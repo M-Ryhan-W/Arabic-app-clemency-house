@@ -361,7 +361,7 @@ serve(async (req) => {
         }
 
         // --- Auth & rate limiting for all AI actions ---
-        const aiActions = ["start", "reply-stream", "help", "generate-tts", "extract-phrases"];
+        const aiActions = ["start", "reply-stream", "help", "generate-tts", "extract-phrases", "translate"];
         if (aiActions.includes(action)) {
             const authResult = await verifyUserAndCheckLimits(req, action);
             if (authResult instanceof Response) return authResult;
