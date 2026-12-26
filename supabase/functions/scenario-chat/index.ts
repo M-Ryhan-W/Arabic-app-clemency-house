@@ -6,6 +6,7 @@ import { extractResponseText, generationConfig, vertexUrl } from "../_shared/ver
 const ttsCache = new Map<string, { audio: string; ts: number }>();
 const TTS_CACHE_MAX = 50; // max entries
 const TTS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24h
+const MAX_TTS_CHARACTERS = 1000; // also set in src/speech.js
 const SCENARIO_VOICE_POOL = [
     "ar-XA-Chirp3-HD-Puck",
     "ar-XA-Chirp3-HD-Aoede",
@@ -47,7 +48,7 @@ async function hashText(text: string): Promise<string> {
 const DAILY_SESSION_LIMIT = 3;   // Max scenario starts per user per day
 const DAILY_REQUEST_LIMIT = 100; // Max total AI requests per user per day
 
-async function verifyUserAndCheckLimits(req: Request, action: string): Promise<{ userId: string } | Response> {
+async function verifyUser(req: Request) {
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) {
         return new Response(JSON.stringify({ error: "Missing authorization" }), {
@@ -68,7 +69,13 @@ async function verifyUserAndCheckLimits(req: Request, action: string): Promise<{
         });
     }
 
-    // Check and increment usage
+    return { supabase, user };
+}
+
+type SignedIn = Exclude<Awaited<ReturnType<typeof verifyUser>>, Response>;
+
+/** Adds one to today's usage, or returns the refusal if the limit is reached. */
+async function countRequest({ supabase, user }: SignedIn, action: string): Promise<Response | null> {
     const today = new Date().toISOString().split("T")[0];
 
     // Upsert daily usage row
@@ -116,7 +123,7 @@ async function verifyUserAndCheckLimits(req: Request, action: string): Promise<{
             .eq("usage_date", today);
     }
 
-    return { userId: user.id };
+    return null;
 }
 
 // ---- OAuth Token Cache ----
@@ -362,9 +369,16 @@ serve(async (req) => {
 
         // --- Auth & rate limiting for all AI actions ---
         const aiActions = ["start", "reply-stream", "help", "generate-tts", "extract-phrases", "translate"];
+        let auth: SignedIn | null = null;
         if (aiActions.includes(action)) {
-            const authResult = await verifyUserAndCheckLimits(req, action);
+            const authResult = await verifyUser(req);
             if (authResult instanceof Response) return authResult;
+            auth = authResult;
+            // generate-tts counts itself, and only when the audio isn't saved yet
+            if (action !== "generate-tts") {
+                const overLimit = await countRequest(auth, action);
+                if (overLimit) return overLimit;
+            }
         }
 
         // Action: start
@@ -790,6 +804,11 @@ Respond ONLY with valid JSON in this exact shape (no markdown, no commentary):
         if (action === "generate-tts") {
             const textToSpeak = reqBody.text || "مرحباً";
             const voice = reqBody.voice || DEFAULT_SCENARIO_VOICE;
+            if (textToSpeak.length > MAX_TTS_CHARACTERS) {
+                return new Response(JSON.stringify({ error: "Text is too long to read out" }), {
+                    status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+                });
+            }
             // Optional writeback: persists the generated audio directly onto a
             // domain row (e.g. word_of_the_day) so subsequent reads of that row
             // include the audio in the same query — no extra edge round trip.
@@ -833,28 +852,28 @@ Respond ONLY with valid JSON in this exact shape (no markdown, no commentary):
                 });
             }
 
-            // L2: Check persistent Supabase DB cache (shared across all users)
+            // L2: Check persistent Supabase DB cache (shared across all users).
+            // Entries never expire: the same phrase always sounds the same, so
+            // each one is only ever paid for once.
             const textHash = await hashText(getTtsCacheKey(textToSpeak, voice));
             const { data: dbCached } = await adminSb
                 .from("tts_cache")
-                .select("audio_base64, created_at")
+                .select("audio_base64")
                 .eq("text_hash", textHash)
-                .single();
+                .maybeSingle();
 
             if (dbCached) {
-                const age = Date.now() - new Date(dbCached.created_at).getTime();
-                if (age < 24 * 60 * 60 * 1000) {
-                    // Still fresh — populate in-memory cache and return
-                    setTtsCached(textToSpeak, voice, dbCached.audio_base64);
-                    await persistWriteback(dbCached.audio_base64);
-                    return new Response(JSON.stringify({ audioBase64: dbCached.audio_base64 }), {
-                        headers: { ...corsHeaders, "Content-Type": "application/json" },
-                    });
-                } else {
-                    // Expired — delete stale entry
-                    await adminSb.from("tts_cache").delete().eq("text_hash", textHash);
-                }
+                setTtsCached(textToSpeak, voice, dbCached.audio_base64);
+                await persistWriteback(dbCached.audio_base64);
+                return new Response(JSON.stringify({ audioBase64: dbCached.audio_base64 }), {
+                    headers: { ...corsHeaders, "Content-Type": "application/json" },
+                });
             }
+
+            // Only new audio costs money, so only new audio counts towards the
+            // student's daily limit.
+            const overLimit = await countRequest(auth!, action);
+            if (overLimit) return overLimit;
 
             // Cache miss — generate from Google TTS
             const { token } = await getAccessToken();

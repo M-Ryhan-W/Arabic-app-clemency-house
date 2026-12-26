@@ -1,9 +1,9 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Icon } from '@iconify/react';
 import { Capacitor } from '@capacitor/core';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
-import { TextToSpeech } from '@capacitor-community/text-to-speech';
+import ListenButton from './components/ListenButton';
 import { BackButton, Button, IconButton, Loading, PhraseCard, ProgressBar, Screen, ScreenHeader, StatusMessage } from './components/ui';
 import './PreBookLesson.css';
 
@@ -199,49 +199,6 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
   const [buildDone, setBuildDone] = useState(false);
   const advanceTimer = useRef(null);
   const xpTimer = useRef(null);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-
-  const speakArabic = useCallback(async (text) => {
-    if (!text || isSpeaking) return;
-    setIsSpeaking(true);
-    const lang = 'ar-SA';
-    const rate = 0.85;
-
-    if (Capacitor.isNativePlatform()) {
-      try {
-        try { await TextToSpeech.stop(); } catch (_) {}
-        await TextToSpeech.speak({ text, lang, rate, volume: 1.0 });
-        setIsSpeaking(false);
-        return;
-      } catch (e) {
-        try {
-          await TextToSpeech.speak({ text, lang: 'ar', rate, volume: 1.0 });
-          setIsSpeaking(false);
-          return;
-        } catch (_) {}
-      }
-    }
-
-    if (window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-        await new Promise(r => setTimeout(r, 50));
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = lang;
-        utter.rate = rate;
-        utter.volume = 1.0;
-        const voices = window.speechSynthesis.getVoices() || [];
-        const match = voices.find(v => v.lang === lang) || voices.find(v => v.lang.startsWith('ar'));
-        if (match) utter.voice = match;
-        utter.onend = () => setIsSpeaking(false);
-        utter.onerror = () => setIsSpeaking(false);
-        window.speechSynthesis.speak(utter);
-      } catch (e) { setIsSpeaking(false); }
-    } else {
-      setIsSpeaking(false);
-    }
-  }, [isSpeaking]);
-
   const step = steps[stepIdx];
   const progress = steps.length > 0 ? (stepIdx / steps.length) * 100 : 0;
 
@@ -254,11 +211,6 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
     setUsedSet(new Set());
     setShakeIdx(-1);
     setBuildDone(false);
-    setIsSpeaking(false);
-    try {
-      if (Capacitor.isNativePlatform()) TextToSpeech.stop();
-      else window.speechSynthesis?.cancel();
-    } catch (_) {}
   }, [stepIdx]);
 
   function addXp(base) {
@@ -361,10 +313,6 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
     backRef.current = null;
     clearTimeout(advanceTimer.current);
     clearTimeout(xpTimer.current);
-    try {
-      if (Capacitor.isNativePlatform()) TextToSpeech.stop();
-      else window.speechSynthesis?.cancel();
-    } catch { /* nothing playing */ }
   }, [backRef]);
 
   // ── Loading state ──
@@ -533,7 +481,7 @@ export default function PreBookLesson({ items, loading = false, error = '', onCo
 
       {(canContinue || step.type === 'flashcard') && (
         <footer className="ui-action-bar">
-          <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" className="is-large" onClick={() => { haptic(); speakArabic(listenText); }} />
+          <ListenButton text={listenText} className="is-large" onPress={haptic} />
           {canContinue
             ? <Button className="flex-1" onClick={() => { haptic(); advance(); }}>Continue</Button>
             : <Button className="flex-1" onClick={() => { haptic(); setRevealed(true); }}>Show meaning</Button>}

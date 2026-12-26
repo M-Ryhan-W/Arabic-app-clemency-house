@@ -492,6 +492,11 @@ textarea.ui-field { resize: none; }
   .ui-phrase { padding-block: 20px; }
 }
 
+/* A Listen button while its phrase is being said */
+.ui-btn.is-voice-loading svg, .ui-icon-btn.is-voice-loading svg { animation: ui-voice-loading 0.9s ease-in-out infinite; }
+@keyframes ui-voice-loading { 50% { opacity: 0.25; } }
+.ui-btn.is-voice-playing, .ui-icon-btn.is-primary.is-voice-playing { background: var(--primary); color: var(--primary-foreground); }
+
 /* Short phones: leave room for the sentence between the picture and the microphone */
 @media (max-height: 640px) {
   .picture-pin img { max-height: 104px; }

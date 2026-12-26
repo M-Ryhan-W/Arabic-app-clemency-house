@@ -239,11 +239,11 @@ export function PhraseCard({ arabic, english, note, transliteration, size }) {
 }
 
 /** Previous · Listen · Next, used by every card carousel. */
-export function CarouselActions({ onPrevious, onListen, onNext, nextLabel = "Next" }) {
+export function CarouselActions({ onPrevious, listen, onNext, nextLabel = "Next" }) {
   return (
     <>
       <IconButton icon="solar:alt-arrow-left-linear" label="Previous" className="is-large" onClick={onPrevious} disabled={!onPrevious} />
-      {onListen && <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" className="is-large" onClick={onListen} />}
+      {listen}
       <Button className="flex-1" trailingIcon="solar:alt-arrow-right-linear" onClick={onNext}>{nextLabel}</Button>
     </>
   );

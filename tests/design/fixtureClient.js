@@ -304,7 +304,7 @@ export const supabase = {
         return { data: null, error: { message: "Preview: request failed" } };
       const reply = functionReplies[name];
       return {
-        data: (typeof reply === "function" ? reply(options?.body || {}) : reply) ?? null,
+        data: (typeof reply === "function" ? await reply(options?.body || {}) : reply) ?? null,
         error: null,
       };
     },
@@ -325,6 +325,26 @@ const pictureFeedback = {
     { type: "correction_challenge", instruction: "Add the article when you talk about one particular thing.", original: "يَشْرَبُ قَهْوَة", corrected: "يَشْرَبُ القَهْوَةَ" },
     { type: "improvement", suggestion: "Describe how the place feels.", example: "المَكَانُ هَادِئٌ وَمُرِيحٌ" },
   ],
+};
+
+// A second of a quiet tone, standing in for the AI voice
+const tone = (() => {
+  const rate = 8000;
+  const view = new DataView(new ArrayBuffer(44 + rate));
+  const write = (at, text) => [...text].forEach((letter, i) => view.setUint8(at + i, letter.charCodeAt(0)));
+  write(0, "RIFF"); view.setUint32(4, 36 + rate, true); write(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate, true); view.setUint16(32, 1, true); view.setUint16(34, 8, true);
+  write(36, "data"); view.setUint32(40, rate, true);
+  for (let i = 0; i < rate; i++) view.setUint8(44 + i, 128 + 24 * Math.sin((2 * Math.PI * 330 * i) / rate));
+  return btoa(String.fromCharCode(...new Uint8Array(view.buffer)));
+})();
+
+window.voiceRequests = [];
+const voiceReply = async (text) => {
+  window.voiceRequests.push(text);
+  await new Promise((resolve) => setTimeout(resolve, Number(params.get("voicedelay")) || 0));
+  return { audioBase64: tone };
 };
 
 const functionReplies = {
@@ -365,8 +385,8 @@ const functionReplies = {
     const pass = exerciseType === "speak-check" || correctionAttempts++ > 0;
     return { ok: true, pass, transcript: "يَشْرَبُ القَهْوَةَ", feedback: pass ? "Good, that was clear." : "Almost. Say the article in القهوة." };
   },
-  "scenario-chat": ({ action }) =>
-    ({
+  "scenario-chat": ({ action, text }) =>
+    action === "generate-tts" ? voiceReply(text) : ({
       "get-scenario": {
         id: "cafe",
         title: "At the café",

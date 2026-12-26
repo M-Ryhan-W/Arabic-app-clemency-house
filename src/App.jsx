@@ -4,6 +4,9 @@ import PrimaryNavigation from './components/PrimaryNavigation';
 import ScenarioChat from "./ScenarioChat";
 import PreBookLesson from "./PreBookLesson";
 import { microphoneErrorMessage, startRecorder } from "./recorder";
+import { getAudioCtx, releaseSoundEffects } from "./audioContext";
+import { prepareVoice, rememberVoice, stopSpeaking } from "./speech";
+import ListenButton from "./components/ListenButton";
 import { SUPABASE_ANON_KEY, SUPABASE_URL, supabase } from "./supabaseClient";
 import { Leapfrog } from 'ldrs/react';
 import 'ldrs/react/Leapfrog.css';
@@ -18,7 +21,6 @@ import {
   MicButton, PhraseCard, ProgressBar, Screen, ScreenHeader, SectionTitle, Segmented, StatTile, StatusMessage, TabHeader,
 } from './components/ui';
 import { Icon } from "@iconify/react";
-import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import "./App.css";
 
 // Initialize status bar for edge-to-edge design
@@ -74,16 +76,6 @@ function getUkMidnightUtcIso(date = new Date()) {
 }
 
 // ===== SOUND SYSTEM — Layered Feedback =====
-
-// Shared AudioContext — reuse to avoid Android throttling
-let _sharedAudioCtx = null;
-const getAudioCtx = () => {
-  if (!_sharedAudioCtx || _sharedAudioCtx.state === 'closed') {
-    _sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  }
-  if (_sharedAudioCtx.state === 'suspended') _sharedAudioCtx.resume();
-  return _sharedAudioCtx;
-};
 
 // Debounce to prevent double-fire
 let _lastClickTime = 0;
@@ -222,49 +214,6 @@ const triggerHeavyHaptic = async () => {
       try { await Haptics.impact({ style: ImpactStyle.Heavy }); } catch (e) { }
     }, 100);
   } catch (e) { }
-};
-
-// ✅ TEXT-TO-SPEECH HELPER
-let ttsVoices = [];
-
-// Pre-load voices (they load asynchronously on many platforms)
-if (typeof window !== 'undefined' && window.speechSynthesis) {
-  const loadVoices = () => { ttsVoices = window.speechSynthesis.getVoices(); };
-  loadVoices();
-  window.speechSynthesis.onvoiceschanged = loadVoices;
-}
-
-const speakText = (text, lang = 'ar-SA') => {
-  if (!text) return;
-  const synth = window.speechSynthesis;
-  if (!synth) return;
-
-  synth.cancel();
-
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = lang;
-  utterance.volume = 1.0;
-
-  // Arabic: slower rate + slightly lower pitch for more natural sound
-  utterance.rate = 0.75;
-  utterance.pitch = 1.0;
-
-  // Pick the best Arabic voice — strongly prefer FEMALE voices
-  const voices = synth.getVoices();
-  const langPrefix = lang.split('-')[0];
-  const langVoices = voices.filter(v => v.lang.startsWith(langPrefix));
-  // Female name hints (common female Arabic TTS voice names)
-  const femaleHints = ['female', 'laila', 'maryam', 'fatima', 'amira', 'zineb', 'samira', 'zeina', 'noura', 'hoda'];
-  const maleHints = ['male', 'maged', 'tarik', 'mansour', 'ahmed'];
-  // Filter out male voices first
-  const nonMale = langVoices.filter(v => !maleHints.some(h => v.name.toLowerCase().includes(h)));
-  // Find explicitly female
-  const femaleVoice = langVoices.find(v => femaleHints.some(h => v.name.toLowerCase().includes(h)));
-  // Google female preferred
-  const googleFemale = nonMale.find(v => v.name.toLowerCase().includes('google'));
-  utterance.voice = femaleVoice || googleFemale || nonMale[0] || langVoices[0] || null;
-
-  synth.speak(utterance);
 };
 
 // Normalize Arabic text (remove tashkeel, normalize alef/ya/ta-marbuta)
@@ -544,41 +493,6 @@ function App() {
   const [hideInstruction, setHideInstruction] = useState(false);
   const [isSlowSpeed, setIsSlowSpeed] = useState(false);
   const [showParagraphTranslations, setShowParagraphTranslations] = useState(false);
-  const scenarioTtsCache = useRef({});
-  // Persistent TTS cache (localStorage, LRU ~40 entries).
-  // Survives app restarts so previously-played audio plays instantly
-  // with zero network.
-  const TTS_PERSIST_KEY = 'tts_cache_v1';
-  const TTS_PERSIST_MAX = 40;
-  const loadPersistTts = () => {
-    try {
-      const raw = localStorage.getItem(TTS_PERSIST_KEY);
-      return raw ? JSON.parse(raw) : {};
-    } catch { return {}; }
-  };
-  const getPersistTts = (text) => {
-    const c = loadPersistTts();
-    const entry = c[text];
-    if (!entry) return null;
-    entry.t = Date.now();
-    try { localStorage.setItem(TTS_PERSIST_KEY, JSON.stringify(c)); } catch {}
-    return entry.a;
-  };
-  const setPersistTts = (text, audioBase64) => {
-    try {
-      const c = loadPersistTts();
-      c[text] = { a: audioBase64, t: Date.now() };
-      const keys = Object.keys(c);
-      if (keys.length > TTS_PERSIST_MAX) {
-        keys.sort((k1, k2) => c[k1].t - c[k2].t);
-        keys.slice(0, keys.length - TTS_PERSIST_MAX).forEach(k => delete c[k]);
-      }
-      localStorage.setItem(TTS_PERSIST_KEY, JSON.stringify(c));
-    } catch {
-      // Quota exceeded — reset with just this one entry
-      try { localStorage.setItem(TTS_PERSIST_KEY, JSON.stringify({ [text]: { a: audioBase64, t: Date.now() } })); } catch {}
-    }
-  };
 
   // AUTH STATE
   const [user, setUser] = useState(null);
@@ -935,12 +849,10 @@ function App() {
   const [analysisStep, setAnalysisStep] = useState(0); // for animated loading messages
   const analysisTimerRef = useRef(null);
   const pictureAudioRef = useRef(null);
-  const scenarioAudioRef = useRef(null);
   const pictureRecorderRef = useRef(null); // the live recording, of the picture or of a feedback answer
   const pictureMicRequestRef = useRef(null); // set while the microphone is starting
   const [pictureMicStarting, setPictureMicStarting] = useState(false);
   const [pictureZoomed, setPictureZoomed] = useState(false);
-  const ttsRequestRef = useRef(0);
 
   // ✅ SCENARIO CHAT STATE
   const [scenarioData, setScenarioData] = useState(null); // { id, emoji, title, titleAr }
@@ -1003,144 +915,6 @@ function App() {
       activeDaysSet: activeSet,
     };
   }, [activeDatesHistory, lessonProgress, speakingLessonProgress]);
-
-  
-
-  // ---------- TTS (Web Speech API) ----------
-
-  const speakAiAudio = async (text, onComplete) => {
-    if (!text) return;
-    try {
-      // L1: in-memory cache (same session)
-      if (scenarioTtsCache.current[text]) {
-        if (scenarioAudioRef.current) scenarioAudioRef.current.pause();
-        const audio = new Audio(`data:audio/mp3;base64,${scenarioTtsCache.current[text]}`);
-        scenarioAudioRef.current = audio;
-        if (onComplete) audio.onended = onComplete;
-        audio.play().catch(e => console.error("Cached audio play failed:", e));
-        return;
-      }
-
-      // L2: persistent client cache (localStorage — survives restarts)
-      const persisted = getPersistTts(text);
-      if (persisted) {
-        scenarioTtsCache.current[text] = persisted;
-        if (scenarioAudioRef.current) scenarioAudioRef.current.pause();
-        const audio = new Audio(`data:audio/mp3;base64,${persisted}`);
-        scenarioAudioRef.current = audio;
-        if (onComplete) audio.onended = onComplete;
-        audio.play().catch(e => console.error("Persisted audio play failed:", e));
-        return;
-      }
-
-      // L3: network — hits edge function → DB cache or Google TTS
-      const { data, error } = await supabase.functions.invoke("scenario-chat", {
-        body: { action: "generate-tts", text }
-      });
-      if (error) throw error;
-      const parsed = typeof data === 'string' ? JSON.parse(data) : data;
-      if (parsed.audioBase64) {
-        scenarioTtsCache.current[text] = parsed.audioBase64;
-        setPersistTts(text, parsed.audioBase64);
-        if (scenarioAudioRef.current) scenarioAudioRef.current.pause();
-        const audio = new Audio(`data:audio/mp3;base64,${parsed.audioBase64}`);
-        scenarioAudioRef.current = audio;
-        if (onComplete) {
-          audio.onended = onComplete;
-        }
-        audio.play().catch(e => {
-          console.error("Audio playback failed:", e);
-        });
-      } else {
-        throw new Error("No audio returned");
-      }
-    } catch (e) {
-      console.error("High-quality TTS failed:", e);
-    }
-  };
-
-  // Hand the phone's audio over to the voice or the microphone.
-  const releaseSoundEffects = () => {
-    if (_sharedAudioCtx?.state === 'running') _sharedAudioCtx.suspend().catch(() => {});
-  };
-
-  const stopSpeaking = () => {
-    ttsRequestRef.current += 1;
-    scenarioAudioRef.current?.pause();
-    if (Capacitor.isNativePlatform()) TextToSpeech.stop().catch(() => {});
-    else window.speechSynthesis?.cancel();
-  };
-
-  const speakWithTTS = async (text, lang, rate) => {
-    if (!text) { console.warn('TTS: no text'); return; }
-    // Tapping Listen again interrupts the first voice. That must not count as a
-    // failure, or its retry would cut off the new one.
-    const request = ++ttsRequestRef.current;
-    const isStale = () => request !== ttsRequestRef.current;
-    if (scenarioAudioRef.current) scenarioAudioRef.current.pause();
-    // Let the button's click sound finish first
-    await new Promise(r => setTimeout(r, 70));
-    if (isStale()) return;
-    releaseSoundEffects();
-
-    const isNative = Capacitor.isNativePlatform();
-    console.log(`TTS: text="${text.substring(0,30)}..." lang=${lang} native=${isNative}`);
-
-    if (isNative) {
-      try {
-        try { await TextToSpeech.stop(); } catch (_) {}
-        if (isStale()) return;
-        console.log('TTS: calling native speak...');
-        await TextToSpeech.speak({ text, lang, rate, volume: 1.0 });
-        console.log('TTS: native speak finished OK');
-        return;
-      } catch (e) {
-        if (isStale()) return;
-        console.warn('TTS: native failed:', e?.message || e);
-        // Try with just the base language code (e.g. 'ar' instead of 'ar-SA')
-        try {
-          const baseLang = lang.split('-')[0];
-          console.log(`TTS: retrying native with lang=${baseLang}`);
-          await TextToSpeech.speak({ text, lang: baseLang, rate, volume: 1.0 });
-          console.log('TTS: native retry OK');
-          return;
-        } catch (e2) {
-          if (isStale()) return;
-          console.warn('TTS: native retry also failed:', e2?.message || e2);
-        }
-      }
-    }
-
-    // Web: use speechSynthesis directly
-    if (window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-        await new Promise(r => setTimeout(r, 50));
-        if (isStale()) return;
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = lang;
-        utter.rate = rate;
-        utter.volume = 1.0;
-        const voices = window.speechSynthesis.getVoices() || [];
-        console.log(`TTS: web voices available: ${voices.length}, looking for ${lang}`);
-        const match = voices.find(v => v.lang === lang) || voices.find(v => v.lang.startsWith(lang.split('-')[0]));
-        if (match) {
-          console.log(`TTS: matched voice: ${match.name} (${match.lang})`);
-          utter.voice = match;
-        } else {
-          console.log('TTS: no matching voice, using default');
-        }
-        utter.onerror = (ev) => console.warn('TTS: utterance error:', ev.error);
-        utter.onend = () => console.log('TTS: utterance finished');
-        window.speechSynthesis.speak(utter);
-      } catch (e) { console.warn('TTS: web failed:', e); }
-    } else {
-      console.warn('TTS: speechSynthesis not available');
-    }
-  };
-
-  const speakArabic = (text) => speakWithTTS(text, 'ar-SA', 0.85);
-  const speakEnglish = (text) => speakWithTTS(text, 'en-US', 0.95);
 
   // ---------- TRANSITION HELPER ----------
 
@@ -1540,7 +1314,7 @@ function App() {
       pictureRecorderRef.current = null;
 
       // Cancel speech synthesis
-      try { window.speechSynthesis?.cancel(); } catch (e) { }
+      stopSpeaking();
     };
   }, []);
 
@@ -3169,38 +2943,12 @@ function App() {
   // (b) asks the edge function to write it back onto the row for future users.
   function primeWotdAudio(wordRow, examplesRows) {
     if (!wordRow) return;
-    const prewarm = (text, table, id) => {
-      if (!text) return;
-      if (scenarioTtsCache.current[text]) return;
-      const persisted = getPersistTts(text);
-      if (persisted) { scenarioTtsCache.current[text] = persisted; return; }
-      // Fire-and-forget background prewarm
-      supabase.functions.invoke("scenario-chat", {
-        body: { action: "generate-tts", text, writeback: { table, id } }
-      }).then(({ data, error }) => {
-        if (error) return;
-        const parsed = typeof data === 'string' ? JSON.parse(data) : data;
-        if (parsed?.audioBase64) {
-          scenarioTtsCache.current[text] = parsed.audioBase64;
-          setPersistTts(text, parsed.audioBase64);
-        }
-      }).catch(() => {});
+    const prime = (text, table, row) => {
+      if (row.audio_base64) rememberVoice(text, row.audio_base64);
+      else prepareVoice(text, { table, id: row.id });
     };
-
-    if (wordRow.audio_base64) {
-      scenarioTtsCache.current[wordRow.arabic_text] = wordRow.audio_base64;
-      setPersistTts(wordRow.arabic_text, wordRow.audio_base64);
-    } else {
-      prewarm(wordRow.arabic_text, "word_of_the_day", wordRow.id);
-    }
-    for (const ex of examplesRows) {
-      if (ex.audio_base64) {
-        scenarioTtsCache.current[ex.example_arabic] = ex.audio_base64;
-        setPersistTts(ex.example_arabic, ex.audio_base64);
-      } else {
-        prewarm(ex.example_arabic, "word_of_the_day_examples", ex.id);
-      }
-    }
+    prime(wordRow.arabic_text, "word_of_the_day", wordRow);
+    examplesRows.forEach((example) => prime(example.example_arabic, "word_of_the_day_examples", example));
   }
 
   function resetWotdFlow() {
@@ -3948,10 +3696,8 @@ function App() {
       audioChunksRef.current = [];
       cleanupPreviewAudio();
       setRecordedAudio(null);
-      window.speechSynthesis?.cancel();
-      if (_sharedAudioCtx && _sharedAudioCtx.state === 'running') {
-        try { await _sharedAudioCtx.suspend(); } catch (_) {}
-      }
+      stopSpeaking();
+      await releaseSoundEffects();
       if (mediaRecorderRef.current?.stream) {
         mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
       }
@@ -6020,7 +5766,7 @@ function App() {
           <div className="ui-recorder">
             <MicButton recording={isRecording} loading={isCheckingAnswer} onClick={tap(() => (isRecording ? stopRecording() : (clearAttempt(), startRecording())))} />
             <p role="status">{isCheckingAnswer ? 'Checking your answer…' : isRecording ? 'Recording… tap to stop' : 'Tap to record'}</p>
-            {!isTranslate && !isRecording && <Button variant="tint" size="sm" icon="solar:volume-loud-bold" onClick={tap(() => speakArabic(item.arabic_text))}>Listen first</Button>}
+            {!isTranslate && !isRecording && listenTo(item.arabic_text, { children: 'Listen first' })}
           </div>
         )}
         {speechError && <p className="ui-error" role="alert">{speechError}</p>}
@@ -6076,7 +5822,7 @@ function App() {
           back={goingBack}
           contentKey="word"
           header={<ScreenHeader title={title} onBack={goBack} progress={(1 / steps) * 100} />}
-          footer={<CarouselActions onPrevious={goBack} onListen={tap(() => speakAiAudio(currentWotd.arabic_text))} onNext={goTo(wotdExamples.length > 0 ? "examples" : "complete")} nextLabel={wotdExamples.length > 0 ? "See examples" : "Finish"} />}
+          footer={<CarouselActions onPrevious={goBack} listen={listenTo(currentWotd.arabic_text, { className: 'is-large' })} onNext={goTo(wotdExamples.length > 0 ? "examples" : "complete")} nextLabel={wotdExamples.length > 0 ? "See examples" : "Finish"} />}
         >
           <PhraseCard arabic={currentWotd.arabic_text} transliteration={currentWotd.transliteration} english={currentWotd.english_text} />
         </Screen>
@@ -6091,7 +5837,7 @@ function App() {
           back={goingBack}
           contentKey={`example-${wotdExampleIndex}`}
           header={<ScreenHeader title={`Example ${wotdExampleIndex + 1} of ${wotdExamples.length}`} onBack={goBack} progress={((2 + wotdExampleIndex) / steps) * 100} />}
-          footer={<CarouselActions onPrevious={goBack} onListen={tap(() => speakAiAudio(example.example_arabic))} onNext={isLast ? goTo("complete") : tap(() => { setTransitionDirection("forward"); setWotdExampleIndex((index) => index + 1); })} nextLabel={isLast ? "Finish" : "Next"} />}
+          footer={<CarouselActions onPrevious={goBack} listen={listenTo(example.example_arabic, { className: 'is-large' })} onNext={isLast ? goTo("complete") : tap(() => { setTransitionDirection("forward"); setWotdExampleIndex((index) => index + 1); })} nextLabel={isLast ? "Finish" : "Next"} />}
         >
           <PhraseCard size="md" arabic={example.example_arabic} english={example.example_english} note={example.notes} />
         </Screen>
@@ -6133,7 +5879,7 @@ function App() {
     );
   }
 
-  const listenTo = (text) => <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" disabled={pictureMicStarting || challengeRecording} onClick={tap(() => speakArabic(text))} />;
+  const listenTo = (text, props) => <ListenButton text={text} onPress={triggerHaptic} disabled={pictureMicStarting || challengeRecording} {...props} />;
 
   function renderChallenge(step) {
     const isCorrection = step.type === 'correction_challenge';
@@ -6277,7 +6023,7 @@ function App() {
           footer={(
             <CarouselActions
               onPrevious={goBack}
-              onListen={tap(() => speakArabic(item.arabic_text || item.arabic))}
+              listen={listenTo(item.arabic_text || item.arabic, { className: 'is-large' })}
               onNext={isLast ? startDescribing : tap(() => { setTransitionDirection("forward"); setPictureVocabIndex((index) => index + 1); })}
               nextLabel={isLast ? "Describe it" : "Next"}
             />
@@ -6536,7 +6282,7 @@ function App() {
           footer={(
             <CarouselActions
               onPrevious={goBack}
-              onListen={arabic ? tap(() => speakArabic(arabic)) : null}
+              listen={arabic && listenTo(arabic, { className: 'is-large' })}
               onNext={index < items.length - 1 ? tap(() => { setTransitionDirection("forward"); setIndex(index + 1); }) : next}
               nextLabel={index < items.length - 1 ? 'Next' : 'Continue'}
             />
@@ -6564,7 +6310,7 @@ function App() {
           <div className="ui-recorder">
             <MicButton recording={isRecording} loading={isCheckingAnswer} onClick={tap(() => (isRecording ? stopRecording() : startRecording()))} />
             <p role="status">{isCheckingAnswer ? 'Checking your answer…' : isRecording ? 'Recording… tap to stop' : speechFeedback ? 'Tap to try again' : 'Tap to record'}</p>
-            {!isRecording && !isCheckingAnswer && <Button variant="tint" size="sm" icon="solar:volume-loud-bold" onClick={tap(() => speakArabic(prompt))}>Listen first</Button>}
+            {!isRecording && !isCheckingAnswer && listenTo(prompt, { children: 'Listen first' })}
           </div>
           {speechError && <p className="ui-error" role="alert">{speechError}</p>}
           {renderSpeechFeedback()}
