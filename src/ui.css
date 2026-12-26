@@ -374,7 +374,14 @@ textarea.ui-field { resize: none; }
 
 /* ---------- Picture of the Day ---------- */
 .picture-frame { width: 100%; max-height: 56vh; object-fit: contain; border-radius: 22px; border: 1px solid var(--border); background: var(--card); }
-.picture-frame.is-compact { height: 150px; object-fit: cover; }
+/* Stays in view through the feedback. Tap to see it full size. */
+.picture-pin { position: relative; flex: none; display: block; width: fit-content; max-width: calc(100% - 2 * var(--gutter)); margin: 4px auto 8px; border-radius: 20px; border: 1px solid var(--border); background: var(--card); overflow: hidden; }
+.picture-pin img { display: block; width: auto; height: auto; max-width: 100%; max-height: clamp(112px, 25vh, 240px); object-fit: contain; }
+.picture-pin svg { position: absolute; right: 8px; bottom: 8px; width: 32px; height: 32px; padding: 7px; border-radius: 10px; background: rgb(13 27 42 / 78%); color: #fff; }
+.picture-pin:active { transform: scale(0.99); }
+.picture-zoom { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: max(72px, calc(56px + env(safe-area-inset-top))) 12px max(24px, env(safe-area-inset-bottom)); background: rgb(5 12 20 / 94%); animation: surfaceReveal var(--motion-fast) ease-out; }
+.picture-zoom img { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; border-radius: 16px; }
+.picture-zoom .ui-icon-btn { position: absolute; top: max(14px, env(safe-area-inset-top)); right: var(--gutter); }
 .hint-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; max-height: 26vh; overflow-y: auto; }
 .hint-list button, .hint-list div { padding: 9px 12px; border-radius: 14px; background: var(--muted); text-align: center; }
 .hint-list strong { display: block; font: 650 19px/1.7 var(--font-arabic); color: var(--foreground); }
@@ -483,4 +490,13 @@ textarea.ui-field { resize: none; }
   .ui-icon-tile.is-xl { width: 64px; height: 64px; font-size: 32px; border-radius: 20px; }
   .lesson-illustration { max-width: 200px; }
   .ui-phrase { padding-block: 20px; }
+}
+
+/* Short phones: leave room for the sentence between the picture and the microphone */
+@media (max-height: 640px) {
+  .picture-pin img { max-height: 104px; }
+  .ui-dock { padding-top: 10px; padding-bottom: max(12px, calc(8px + var(--safe-bottom))); }
+  .ui-dock-inner { gap: 8px; }
+  .ui-dock .ui-mic { width: 76px; height: 76px; }
+  .ui-dock .ui-mic > button { width: 60px; height: 60px; font-size: 26px; }
 }

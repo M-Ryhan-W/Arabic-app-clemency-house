@@ -62,8 +62,9 @@ export function TabHeader({ title, eyebrow, children }) {
   );
 }
 
-/** Full-height screen: fixed header and action bar, scrolling content. */
-export function Screen({ header, footer, center = false, back = false, contentKey, className, children }) {
+/** Full-height screen: fixed header and action bar, scrolling content.
+    `pinned` stays in view under the header; `dock` is a panel for record controls. */
+export function Screen({ header, pinned, footer, dock, center = false, back = false, contentKey, className, children }) {
   const main = useRef(null);
   useEffect(() => {
     main.current?.scrollTo?.(0, 0);
@@ -71,12 +72,14 @@ export function Screen({ header, footer, center = false, back = false, contentKe
   return (
     <div className={cx("ui-screen", className)}>
       {header}
+      {pinned}
       <main ref={main} className={cx("ui-screen-main", center && "is-centered")}>
         <div key={contentKey} className={cx("ui-screen-content", back ? "swipe-in-left" : "swipe-in")}>
           {children}
         </div>
       </main>
       {footer && <footer className="ui-action-bar">{footer}</footer>}
+      {dock && <div className="ui-dock"><div className="ui-dock-inner">{dock}</div></div>}
     </div>
   );
 }

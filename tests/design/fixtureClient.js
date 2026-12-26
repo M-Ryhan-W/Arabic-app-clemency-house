@@ -313,6 +313,20 @@ export const supabase = {
 
 const picturePosts = (id) =>
   tables.community_posts.filter((post) => post.user_id === id);
+let correctionAttempts = 0;
+const pictureFeedback = {
+  is_arabic: true,
+  correct: true,
+  transcript:
+    "فِي الصُّورَةِ مَقْهًى جَمِيلٌ وَأَرَى رَجُلًا يَشْرَبُ قَهْوَة مَعَ صَدِيقِهِ فِي الصَّبَاحِ",
+  rating: "good",
+  steps: [
+    { type: "segment", snippet: "مَقْهًى جَمِيلٌ", analysis: "Clear opening, and the adjective agrees with the noun.", tip: "Add a colour to paint a fuller picture.", teach: { label: "Useful phrase", arabic: "فِي الخَلْفِيَّةِ", english: "in the background" } },
+    { type: "correction_challenge", instruction: "Add the article when you talk about one particular thing.", original: "يَشْرَبُ قَهْوَة", corrected: "يَشْرَبُ القَهْوَةَ" },
+    { type: "improvement", suggestion: "Describe how the place feels.", example: "المَكَانُ هَادِئٌ وَمُرِيحٌ" },
+  ],
+};
+
 const functionReplies = {
   "teacher-dashboard": {
     overview: { student_count: 3, active_today: 1, total_book_lessons: 9 },
@@ -344,17 +358,12 @@ const functionReplies = {
   "teacher-posts": ({ student_id, studentId, user_id, userId }) => ({
     posts: picturePosts(student_id || studentId || user_id || userId || "student-1"),
   }),
-  "speech-check": {
-    is_arabic: true,
-    correct: true,
-    transcript:
-      "فِي الصُّورَةِ مَقْهًى جَمِيلٌ وَأَرَى رَجُلًا يَشْرَبُ قَهْوَة مَعَ صَدِيقِهِ فِي الصَّبَاحِ",
-    rating: "good",
-    steps: [
-      { type: "segment", snippet: "مَقْهًى جَمِيلٌ", analysis: "Clear opening, and the adjective agrees with the noun.", tip: "Add a colour to paint a fuller picture.", teach: { label: "Useful phrase", arabic: "فِي الخَلْفِيَّةِ", english: "in the background" } },
-      { type: "correction_challenge", instruction: "Add the article when you talk about one particular thing.", original: "يَشْرَبُ قَهْوَة", corrected: "يَشْرَبُ القَهْوَةَ" },
-      { type: "improvement", suggestion: "Describe how the place feels.", example: "المَكَانُ هَادِئٌ وَمُرِيحٌ" },
-    ],
+  "speech-check": ({ exerciseType, mimeType }) => {
+    if (!mimeType) return { ok: false, _error: "Preview: no recording format was sent" };
+    if (exerciseType === "picture-describe" || !/check$/.test(exerciseType)) return pictureFeedback;
+    // The first correction attempt fails, so that trying again can be checked.
+    const pass = exerciseType === "speak-check" || correctionAttempts++ > 0;
+    return { ok: true, pass, transcript: "يَشْرَبُ القَهْوَةَ", feedback: pass ? "Good, that was clear." : "Almost. Say the article in القهوة." };
   },
   "scenario-chat": ({ action }) =>
     ({

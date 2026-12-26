@@ -3,6 +3,7 @@ import AuthScreen from './components/AuthScreen';
 import PrimaryNavigation from './components/PrimaryNavigation';
 import ScenarioChat from "./ScenarioChat";
 import PreBookLesson from "./PreBookLesson";
+import { microphoneErrorMessage, startRecorder } from "./recorder";
 import { SUPABASE_ANON_KEY, SUPABASE_URL, supabase } from "./supabaseClient";
 import { Leapfrog } from 'ldrs/react';
 import 'ldrs/react/Leapfrog.css';
@@ -191,11 +192,6 @@ const activateWithKeyboard = (event) => {
 // Light tap (buttons, navigation)
 const triggerHaptic = async () => {
   playClickSound();
-  try { await Haptics.impact({ style: ImpactStyle.Light }); } catch (e) { }
-};
-
-// Haptic only — no audio click (used before TTS to avoid audio session conflict)
-const triggerHapticOnly = async () => {
   try { await Haptics.impact({ style: ImpactStyle.Light }); } catch (e) { }
 };
 
@@ -940,8 +936,11 @@ function App() {
   const analysisTimerRef = useRef(null);
   const pictureAudioRef = useRef(null);
   const scenarioAudioRef = useRef(null);
-  const challengeRecorderRef = useRef(null);
-  const challengeStreamRef = useRef(null);
+  const pictureRecorderRef = useRef(null); // the live recording, of the picture or of a feedback answer
+  const pictureMicRequestRef = useRef(null); // set while the microphone is starting
+  const [pictureMicStarting, setPictureMicStarting] = useState(false);
+  const [pictureZoomed, setPictureZoomed] = useState(false);
+  const ttsRequestRef = useRef(0);
 
   // ✅ SCENARIO CHAT STATE
   const [scenarioData, setScenarioData] = useState(null); // { id, emoji, title, titleAr }
@@ -1060,13 +1059,29 @@ function App() {
     }
   };
 
+  // Hand the phone's audio over to the voice or the microphone.
+  const releaseSoundEffects = () => {
+    if (_sharedAudioCtx?.state === 'running') _sharedAudioCtx.suspend().catch(() => {});
+  };
+
+  const stopSpeaking = () => {
+    ttsRequestRef.current += 1;
+    scenarioAudioRef.current?.pause();
+    if (Capacitor.isNativePlatform()) TextToSpeech.stop().catch(() => {});
+    else window.speechSynthesis?.cancel();
+  };
+
   const speakWithTTS = async (text, lang, rate) => {
     if (!text) { console.warn('TTS: no text'); return; }
+    // Tapping Listen again interrupts the first voice. That must not count as a
+    // failure, or its retry would cut off the new one.
+    const request = ++ttsRequestRef.current;
+    const isStale = () => request !== ttsRequestRef.current;
     if (scenarioAudioRef.current) scenarioAudioRef.current.pause();
-    // Suspend shared AudioContext to release audio focus for system TTS
-    if (_sharedAudioCtx && _sharedAudioCtx.state === 'running') {
-      try { _sharedAudioCtx.suspend(); } catch (_) {}
-    }
+    // Let the button's click sound finish first
+    await new Promise(r => setTimeout(r, 70));
+    if (isStale()) return;
+    releaseSoundEffects();
 
     const isNative = Capacitor.isNativePlatform();
     console.log(`TTS: text="${text.substring(0,30)}..." lang=${lang} native=${isNative}`);
@@ -1074,11 +1089,13 @@ function App() {
     if (isNative) {
       try {
         try { await TextToSpeech.stop(); } catch (_) {}
+        if (isStale()) return;
         console.log('TTS: calling native speak...');
         await TextToSpeech.speak({ text, lang, rate, volume: 1.0 });
         console.log('TTS: native speak finished OK');
         return;
       } catch (e) {
+        if (isStale()) return;
         console.warn('TTS: native failed:', e?.message || e);
         // Try with just the base language code (e.g. 'ar' instead of 'ar-SA')
         try {
@@ -1088,6 +1105,7 @@ function App() {
           console.log('TTS: native retry OK');
           return;
         } catch (e2) {
+          if (isStale()) return;
           console.warn('TTS: native retry also failed:', e2?.message || e2);
         }
       }
@@ -1098,6 +1116,7 @@ function App() {
       try {
         window.speechSynthesis.cancel();
         await new Promise(r => setTimeout(r, 50));
+        if (isStale()) return;
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = lang;
         utter.rate = rate;
@@ -1517,29 +1536,8 @@ function App() {
         }
       } catch (e) { }
 
-
-
-
-
-      try {
-        if (challengeRecorderRef.current && challengeRecorderRef.current.state !== 'inactive') {
-          challengeRecorderRef.current.stop();
-          if (challengeRecorderRef.current.stream) {
-            challengeRecorderRef.current.stream.getTracks().forEach(t => t.stop());
-          }
-          challengeRecorderRef.current = null;
-        }
-      } catch (e) { }
-
-      try {
-        if (challengeStreamRef.current) {
-          challengeStreamRef.current.getTracks().forEach(t => t.stop());
-          challengeStreamRef.current = null;
-        }
-      } catch (e) { }
-
-      // Pause any playing audio
-
+      pictureRecorderRef.current?.cancel();
+      pictureRecorderRef.current = null;
 
       // Cancel speech synthesis
       try { window.speechSynthesis?.cancel(); } catch (e) { }
@@ -3263,6 +3261,7 @@ function App() {
   }
 
   async function loadPictureOfTheDay() {
+    const session = pictureSessionRef.current;
     setLoadingPictureLessons(true);
     try {
       // Get total count of picture lessons
@@ -3295,9 +3294,9 @@ function App() {
           .order("order_index", { ascending: true })
           .limit(1)
           .single();
-        if (fallback) openPictureDescribeLesson(fallback);
+        if (fallback) await openPictureDescribeLesson(fallback, session);
       } else {
-        openPictureDescribeLesson(lesson);
+        await openPictureDescribeLesson(lesson, session);
       }
     } catch (err) {
       console.error("Error in loadPictureOfTheDay:", err);
@@ -3306,7 +3305,23 @@ function App() {
     }
   }
 
-  async function openPictureDescribeLesson(lesson) {
+  async function openPictureDescribeLesson(lesson, session) {
+    // Load the words first, so "Learn the words" always has something to show.
+    let words = [];
+    try {
+      const { data, error } = await supabase
+        .from("picture_describe_vocab")
+        .select("*")
+        .eq("lesson_id", lesson.id)
+        .order("order_index", { ascending: true });
+      if (error) console.error("Error loading picture vocab:", error);
+      words = data || [];
+    } catch (err) {
+      console.error("Error in openPictureDescribeLesson:", err);
+    }
+    if (session !== pictureSessionRef.current) return; // left while it was loading
+
+    setPictureVocab(words);
     setActivePictureLesson(lesson);
     setPicturePhase("intro");
     setPictureVocabIndex(0);
@@ -3315,25 +3330,6 @@ function App() {
     setPictureMatchedWords([]);
     setPictureMissedWords([]);
     setShowPictureHint(false);
-
-    // Load vocab for this lesson
-    try {
-      const { data, error } = await supabase
-        .from("picture_describe_vocab")
-        .select("*")
-        .eq("lesson_id", lesson.id)
-        .order("order_index", { ascending: true });
-
-      if (error) {
-        console.error("Error loading picture vocab:", error);
-        setPictureVocab([]);
-      } else {
-        setPictureVocab(data || []);
-      }
-    } catch (err) {
-      console.error("Error in openPictureDescribeLesson:", err);
-      setPictureVocab([]);
-    }
   }
 
   function openPictureDescribePractice() {
@@ -3414,166 +3410,74 @@ function App() {
     }
   };
 
-  // Start recording for picture describe
-  const startPictureRecording = async () => {
-    // A recording that is discarded must not come back as feedback later.
-    const session = ++pictureSessionRef.current;
+  // Starts the microphone for the picture or for a feedback answer. Extra taps
+  // while it starts are ignored, and a recording that was discarded never comes
+  // back as feedback.
+  const startPictureMic = async ({ maxSeconds, onStarted, onStopping, onFinished }) => {
+    if (pictureMicRequestRef.current || pictureRecorderRef.current) return;
+    const session = pictureSessionRef.current;
     const isDiscarded = () => session !== pictureSessionRef.current;
+    const request = {};
+    pictureMicRequestRef.current = request;
+    setPictureMicStarting(true);
+    setSpeechError("");
+    stopSpeaking();
     try {
-      setSpeechError("");
-
-      const granted = await ensureMicPermission();
-      if (!granted) {
-        setSpeechError("Microphone permission denied. Please enable it in your device settings.");
-        return;
-      }
-
-      audioChunksRef.current = [];
-      setPictureRecording(true);
-
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (isDiscarded()) {
-        stream.getTracks().forEach(track => track.stop());
-        return;
-      }
-
-      // Detect best supported mimeType for this device
-      const mimeTypes = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/ogg;codecs=opus',
-        'audio/mp4',
-        ''  // fallback: let browser pick
-      ];
-      let selectedMime = '';
-      for (const mime of mimeTypes) {
-        if (!mime || (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(mime))) {
-          selectedMime = mime;
-          break;
-        }
-      }
-      console.log('Picture recording: using mimeType:', selectedMime || '(browser default)');
-
-      const recorderOptions = selectedMime ? { mimeType: selectedMime } : {};
-      const mediaRecorder = new MediaRecorder(stream, recorderOptions);
-
-      mediaRecorderRef.current = mediaRecorder;
-
-      mediaRecorder.ondataavailable = (event) => {
-        console.log('Picture ondataavailable: size =', event.data.size);
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      mediaRecorder.onstop = async () => {
-        // Stop all tracks to release the microphone
-        stream.getTracks().forEach(track => track.stop());
-        if (isDiscarded()) return;
-
-        console.log('Picture recording stopped. Chunks:', audioChunksRef.current.length,
-          'Total size:', audioChunksRef.current.reduce((sum, c) => sum + c.size, 0));
-
-        const blobType = selectedMime || 'audio/webm;codecs=opus';
-        const audioBlob = new Blob(audioChunksRef.current, { type: blobType });
-        console.log('Picture audioBlob size:', audioBlob.size);
-
-        if (audioBlob.size < 100) {
-          console.error('Picture recording: audio blob is too small, likely empty recording');
-          setSpeechError('Recording captured no audio. Please check your microphone permissions.');
-          setPictureCheckingAnswer(false);
-          return;
-        }
-
-        // Check audio volume before sending — detect silence client-side
-        try {
-          const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-          const arrayBuffer = await audioBlob.arrayBuffer();
-          const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-          const channelData = audioBuffer.getChannelData(0);
-          // Calculate RMS (root mean square) volume
-          let sumSquares = 0;
-          for (let i = 0; i < channelData.length; i++) {
-            sumSquares += channelData[i] * channelData[i];
-          }
-          const rms = Math.sqrt(sumSquares / channelData.length);
-          console.log('Picture audio RMS volume:', rms);
-          audioCtx.close();
+      if (!(await ensureMicPermission())) throw new DOMException("Permission denied", "NotAllowedError");
+      if (isDiscarded()) return;
+      const recorder = await startRecorder({
+        maxSeconds,
+        onStopping: () => { if (!isDiscarded()) onStopping(); },
+        onFinished: (recording) => {
           if (isDiscarded()) return;
+          pictureRecorderRef.current = null;
+          onFinished(recording, isDiscarded);
+        },
+      });
+      if (isDiscarded()) { recorder.cancel(); return; }
+      releaseSoundEffects();
+      pictureRecorderRef.current = recorder;
+      onStarted();
+    } catch (error) {
+      console.error("Picture microphone error:", error);
+      if (!isDiscarded()) setSpeechError(microphoneErrorMessage(error));
+    } finally {
+      if (pictureMicRequestRef.current === request) {
+        pictureMicRequestRef.current = null;
+        setPictureMicStarting(false);
+      }
+    }
+  };
 
-          // RMS below 0.01 means effectively silence
-          if (rms < 0.01) {
-            console.log('Picture recording: detected silence (RMS too low)');
-            setPictureCheckingAnswer(false);
-            setPicturePhase("silence");
-            return;
-          }
-        } catch (e) {
-          console.warn('Audio volume check failed, proceeding anyway:', e);
-        }
+  const stopPictureMic = () => pictureRecorderRef.current?.stop();
 
-        // Convert blob to base64
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          const base64String = reader.result;
-          const base64Audio = base64String.split(',')[1];
-          console.log('Picture base64 audio length:', base64Audio?.length);
-
-          // Send to backend for transcription
-          await processPictureAudio(base64Audio, isDiscarded);
-        };
-        reader.readAsDataURL(audioBlob);
-      };
-
-      mediaRecorder.start(); // no timeslice — single buffer for correct WebM timestamps
-      console.log('Picture describe recording started');
-
-      // Start countdown timer
+  const startPictureRecording = () => startPictureMic({
+    maxSeconds: PICTURE_MAX_RECORD_SECONDS,
+    onStarted: () => {
       setPictureRecordingTime(0);
-      pictureTimerRef.current = setInterval(() => {
-        setPictureRecordingTime(prev => {
-          const next = prev + 1;
-          if (next >= PICTURE_MAX_RECORD_SECONDS) {
-            // Auto-stop at 2 minutes
-            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-              mediaRecorderRef.current.stop();
-              setPictureRecording(false);
-              setPictureCheckingAnswer(true);
-            }
-            clearInterval(pictureTimerRef.current);
-          }
-          return next;
-        });
-      }, 1000);
-    } catch (err) {
-      console.error("Start picture recording error:", err);
-      setSpeechError("Failed to start recording: " + (err.message || err));
+      setPictureRecording(true);
+      clearInterval(pictureTimerRef.current);
+      pictureTimerRef.current = setInterval(() => setPictureRecordingTime((time) => Math.min(time + 1, PICTURE_MAX_RECORD_SECONDS)), 1000);
+    },
+    onStopping: () => {
+      clearInterval(pictureTimerRef.current);
+      pictureTimerRef.current = null;
       setPictureRecording(false);
-    }
-  };
-
-  const stopPictureRecording = async () => {
-    try {
-      // Clear the timer
-      if (pictureTimerRef.current) {
-        clearInterval(pictureTimerRef.current);
-        pictureTimerRef.current = null;
+      setAnalysisStep(0);
+      setPictureCheckingAnswer(true);
+    },
+    onFinished: ({ base64, mimeType, silent }, isDiscarded) => {
+      if (silent) {
+        setPictureCheckingAnswer(false);
+        setPicturePhase("silence");
+        return;
       }
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
-        setPictureRecording(false);
-        setPictureCheckingAnswer(true);
-        console.log('Picture describe recording stopped');
-      }
-    } catch (e) {
-      console.error('Failed to stop picture recording:', e);
-      setSpeechError('Failed to stop recording: ' + (e.message || e));
-      setPictureRecording(false);
-    }
-  };
+      processPictureAudio(base64, mimeType, isDiscarded);
+    },
+  });
 
   // Process audio and check against vocab
-  const processPictureAudio = async (audioBase64, isDiscarded) => {
+  const processPictureAudio = async (audioBase64, mimeType, isDiscarded) => {
     if (isDiscarded()) return;
     if (!audioBase64 || audioBase64.length > MAX_AUDIO_BASE64_LENGTH) {
       setSpeechError("Recording is too long. Please try a shorter recording.");
@@ -3583,7 +3487,7 @@ function App() {
 
     try {
       // Start animated analysis steps
-      setAnalysisStep(0);
+      clearInterval(analysisTimerRef.current);
       analysisTimerRef.current = setInterval(() => {
         setAnalysisStep(prev => prev + 1);
       }, 2000);
@@ -3594,6 +3498,7 @@ function App() {
         {
           body: {
             audioBase64: audioBase64,
+            mimeType,
             exerciseType: "picture-describe",
             vocabList: pictureVocab.map(v => v.arabic_text),
             lessonContext: activePictureLesson?.title || "",
@@ -3798,12 +3703,15 @@ function App() {
     pictureSessionRef.current += 1;
     if (pictureTimerRef.current) { clearInterval(pictureTimerRef.current); pictureTimerRef.current = null; }
     if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
-    if (mediaRecorderRef.current?.state && mediaRecorderRef.current.state !== 'inactive') {
-      try { mediaRecorderRef.current.stop(); } catch { /* already stopped */ }
-    }
+    pictureRecorderRef.current?.cancel();
+    pictureRecorderRef.current = null;
+    pictureMicRequestRef.current = null;
+    setPictureMicStarting(false);
     setPictureRecording(false);
     setPictureCheckingAnswer(false);
     setPictureRecordingTime(0);
+    setChallengeRecording(false);
+    setChallengeChecking(false);
   }
 
   function exitPictureToHome() {
@@ -3817,6 +3725,7 @@ function App() {
   function pictureBackOneStep() {
     if (!activePictureLesson || loadingPictureLessons) return exitPictureToHome();
     const showWords = () => {
+      cancelPictureRecording();
       setSpeechError("");
       setTransitionDirection("back");
       setPicturePhase("vocab");
@@ -3835,7 +3744,7 @@ function App() {
           variant: 'warning',
           confirmLabel: 'Discard',
           cancelLabel: 'Keep it',
-          onConfirm: () => { cancelPictureRecording(); showWords(); },
+          onConfirm: showWords,
         });
         return;
       case "silence":
@@ -3861,6 +3770,8 @@ function App() {
 
   function resetPictureDescribeFlow() {
     cancelPictureRecording();
+    stopSpeaking();
+    setPictureZoomed(false);
     setSpeechError("");
     setPicturePhase("lessons");
     setActivePictureLesson(null);
@@ -3871,164 +3782,72 @@ function App() {
     setPictureMatchedWords([]);
     setPictureMissedWords([]);
     setShowPictureHint(false);
-    setPictureRecording(false);
-    setPictureCheckingAnswer(false);
     setAiFeedback(null);
     setLoadingAiFeedback(false);
     setPictureFeedbackSteps([]);
     setPictureFeedbackIndex(0);
     setPictureScore(null);
     setPictureVocabStats(null);
-    setChallengeRecording(false);
     setChallengeCompleted({});
     setChallengeResult({});
-    setChallengeChecking(false);
     setAnalysisStep(0);
-    if (analysisTimerRef.current) { clearInterval(analysisTimerRef.current); analysisTimerRef.current = null; }
-    if (challengeRecorderRef.current) {
-      try { challengeRecorderRef.current.stop(); } catch { }
-      challengeRecorderRef.current = null;
-    }
-    if (challengeStreamRef.current) {
-      challengeStreamRef.current.getTracks().forEach(t => t.stop());
-      challengeStreamRef.current = null;
-    }
-    setPictureRecordingTime(0);
-    if (pictureTimerRef.current) {
-      clearInterval(pictureTimerRef.current);
-      pictureTimerRef.current = null;
-    }
   }
 
-  // Challenge mic helpers — actually evaluate via Gemini
-  const startChallengeRecording = async (stepIdx) => {
-    const session = pictureSessionRef.current;
-    const isDiscarded = () => session !== pictureSessionRef.current;
-    try {
-      const granted = await ensureMicPermission();
-      if (!granted) {
-        setChallengeResult(prev => ({ ...prev, [stepIdx]: { good: false, feedback: "Microphone permission denied. Please enable it in your device settings." } }));
-        return;
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (isDiscarded()) {
-        stream.getTracks().forEach(t => t.stop());
-        return;
-      }
-      challengeStreamRef.current = stream;
-      const recorder = new MediaRecorder(stream);
-      challengeRecorderRef.current = recorder;
-      const chunks = [];
-      recorder.ondataavailable = (e) => chunks.push(e.data);
-      recorder.onstop = async () => {
-        if (isDiscarded()) return;
-        const blob = new Blob(chunks, { type: 'audio/webm' });
+  // Feedback answers: say the corrected sentence, or answer the follow-up question.
+  const challengeSeconds = (step) => (step?.type === 'speak_challenge' ? 60 : 20);
 
-        // Check audio volume — detect silence before sending to AI
-        try {
-          const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-          const arrayBuffer = await blob.arrayBuffer();
-          const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-          const channelData = audioBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < channelData.length; i++) sumSq += channelData[i] * channelData[i];
-          const rms = Math.sqrt(sumSq / channelData.length);
-          audioCtx.close();
-          if (rms < 0.01) {
-            setChallengeResult(prev => ({ ...prev, [stepIdx]: { good: false, feedback: "We didn't hear anything — tap the mic and try again.", silent: true } }));
-            setChallengeChecking(false);
-            return;
-          }
-        } catch (e) { console.warn('Challenge audio check failed:', e); }
-
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          const base64 = reader.result;
-          setChallengeChecking(true);
-          try {
-            const step = pictureFeedbackSteps[stepIdx];
-            const isSpeakChallenge = step.type === 'speak_challenge';
-            const expectedText = step.type === 'correction_challenge'
-              ? step.corrected
-              : (step.prompt || step.hint || "");
-            const { data, error } = await supabase.functions.invoke("speech-check", {
-              body: {
-                audioBase64: base64,
-                exerciseType: isSpeakChallenge ? "speak-check" : "challenge-check",
-                expectedText: expectedText
-              }
-            });
-            if (data?.error === 'daily_limit') {
-              setLimitModal({ title: 'Speech check limit reached', message: data.message });
-              setChallengeChecking(false);
-              return;
-            }
-            if (error && handleRateLimitError({ error, fallbackTitle: 'Speech check limit reached' })) {
-              setChallengeChecking(false);
-              return;
-            }
-            if (!error && data) {
-              const parsed = typeof data === "string" ? JSON.parse(data) : data;
-              const pass = parsed?.pass === true;
-              const isSilent = !parsed?.transcript || parsed.transcript.trim() === "";
-              const feedback = isSilent
-                ? "We didn't hear anything — tap the mic and try speaking in Arabic."
-                : (parsed?.feedback || (pass ? "Good!" : "That wasn't quite right."));
-              setChallengeResult(prev => ({
-                ...prev,
-                [stepIdx]: { good: pass, feedback, silent: isSilent }
-              }));
-
-              if (pass) {
-                triggerSuccessFeedback();
-                setChallengeCompleted(prev => ({ ...prev, [stepIdx]: true }));
-              } else {
-                triggerHaptic();
-                // Speak challenges: one attempt only — mark completed on failure
-                // Correction challenges: allow retry
-                if (isSpeakChallenge && !isSilent) {
-                  setChallengeCompleted(prev => ({ ...prev, [stepIdx]: true }));
-                }
-              }
-            } else {
-              // Network/edge error — be honest
-              setChallengeResult(prev => ({ ...prev, [stepIdx]: { good: false, feedback: "Couldn't evaluate — please try again." } }));
-            }
-          } catch {
-            setChallengeResult(prev => ({ ...prev, [stepIdx]: { good: false, feedback: "Couldn't evaluate — please try again." } }));
-          }
-          setChallengeChecking(false);
-        };
-        reader.readAsDataURL(blob);
-      };
-      recorder.start();
-      setChallengeRecording(true);
-
-      // Auto-stop: 60s for speak_challenge follow-up, 10s for correction
-      const step = pictureFeedbackSteps[stepIdx];
-      const timeout = step?.type === 'speak_challenge' ? 60000 : 10000;
-      setTimeout(() => {
-        if (challengeRecorderRef.current?.state === 'recording') {
-          stopChallengeRecording(stepIdx);
-        }
-      }, timeout);
-    } catch (err) {
-      console.error("Challenge mic error:", err);
-      setChallengeCompleted(prev => ({ ...prev, [stepIdx]: true }));
-      setChallengeResult(prev => ({ ...prev, [stepIdx]: { good: false, feedback: "Couldn't access mic." } }));
-    }
+  const startChallengeRecording = (stepIdx) => {
+    const step = pictureFeedbackSteps[stepIdx];
+    const setResult = (result) => setChallengeResult((previous) => ({ ...previous, [stepIdx]: result }));
+    return startPictureMic({
+      maxSeconds: challengeSeconds(step),
+      onStarted: () => { setResult(undefined); setChallengeRecording(true); },
+      onStopping: () => { setChallengeRecording(false); setChallengeChecking(true); },
+      onFinished: async ({ base64, mimeType, silent }, isDiscarded) => {
+        if (silent) setResult({ good: false, feedback: "We didn't hear anything. Tap the mic and try again." });
+        else await checkChallengeAnswer({ step, stepIdx, base64, mimeType, isDiscarded, setResult });
+        if (!isDiscarded()) setChallengeChecking(false);
+      },
+    });
   };
 
-  const stopChallengeRecording = (stepIdx) => {
-    if (challengeRecorderRef.current?.state === 'recording') {
-      challengeRecorderRef.current.stop();
+  const checkChallengeAnswer = async ({ step, stepIdx, base64, mimeType, isDiscarded, setResult }) => {
+    const isSpeakChallenge = step.type === 'speak_challenge';
+    const failed = () => setResult({ good: false, feedback: "We couldn't check your answer. Please try again." });
+    try {
+      const { data, error } = await supabase.functions.invoke("speech-check", {
+        body: {
+          audioBase64: base64,
+          mimeType,
+          exerciseType: isSpeakChallenge ? "speak-check" : "challenge-check",
+          expectedText: isSpeakChallenge ? (step.prompt || step.hint || "") : step.corrected,
+        }
+      });
+      if (isDiscarded()) return;
+      if (data?.error === 'daily_limit') {
+        setLimitModal({ title: 'Speech check limit reached', message: data.message });
+        return;
+      }
+      if (error && handleRateLimitError({ error, fallbackTitle: 'Speech check limit reached' })) return;
+      const parsed = typeof data === "string" ? JSON.parse(data) : data;
+      if (error || !parsed || parsed.ok === false) return failed();
+
+      const pass = parsed.pass === true;
+      const heardNothing = !parsed.transcript?.trim();
+      setResult({
+        good: pass,
+        feedback: heardNothing && !pass
+          ? "We didn't catch that. Tap the mic and try again."
+          : (parsed.feedback || (pass ? "Good!" : "That wasn't quite right.")),
+      });
+      if (pass) triggerSuccessFeedback();
+      else triggerHaptic();
+      // The follow-up question is one attempt; corrections can be repeated.
+      if (pass || (isSpeakChallenge && !heardNothing)) setChallengeCompleted((previous) => ({ ...previous, [stepIdx]: true }));
+    } catch (error) {
+      console.error("Challenge check error:", error);
+      if (!isDiscarded()) failed();
     }
-    if (challengeStreamRef.current) {
-      challengeStreamRef.current.getTracks().forEach(t => t.stop());
-      challengeStreamRef.current = null;
-    }
-    challengeRecorderRef.current = null;
-    setChallengeRecording(false);
   };
 
   // ---------- LOAD PROGRESS WHEN USER CHANGES ----------
@@ -5125,6 +4944,7 @@ function App() {
     if (scenarioPhase) return () => (childBackRef.current || (() => setScenarioPhase(false)))();
     if (practiceMode === "wotd") return wotdBack;
     if (practiceMode === "picture-describe") {
+      if (pictureZoomed) return () => setPictureZoomed(false);
       return showPictureHint ? () => setShowPictureHint(false) : pictureBackOneStep;
     }
     if (practiceMode) return goHome;
@@ -6313,13 +6133,10 @@ function App() {
     );
   }
 
-  const listenTo = (text) => <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" onClick={() => { triggerHapticOnly(); speakArabic(text); }} />;
+  const listenTo = (text) => <IconButton icon="solar:volume-loud-bold" label="Listen" tone="primary" disabled={pictureMicStarting || challengeRecording} onClick={tap(() => speakArabic(text))} />;
 
-  function renderChallenge(step, index) {
+  function renderChallenge(step) {
     const isCorrection = step.type === 'correction_challenge';
-    const result = challengeResult[index];
-    const done = challengeCompleted[index];
-    const isCurrent = index === pictureFeedbackIndex;
     return (
       <>
         <Badge>{isCorrection ? 'Practise a correction' : 'Follow-up question'}</Badge>
@@ -6342,23 +6159,36 @@ function App() {
             {!step.starterWords && step.hint && <p dir="rtl" lang="ar" className="ui-arabic">{step.hint}</p>}
           </>
         )}
-        {result && (!done || result.good || !isCorrection) && (
-          <div className={`ui-callout ${result.good ? 'is-success' : 'is-danger'}`} role="status"><p>{result.feedback}</p></div>
-        )}
-        {done && !result && <Badge tone="muted">Skipped</Badge>}
-        {isCurrent && !done && (
-          <div className="ui-recorder">
-            <MicButton
-              recording={challengeRecording}
-              loading={challengeChecking}
-              seconds={isCorrection ? 10 : 60}
-              onClick={tap(() => (challengeRecording ? stopChallengeRecording(index) : startChallengeRecording(index)))}
-            />
-            <p role="status">{challengeChecking ? 'Checking your answer…' : challengeRecording ? 'Recording… tap to stop' : result ? 'Tap to try again' : 'Tap to record'}</p>
-            {!challengeRecording && !challengeChecking && (
-              <Button variant="ghost" size="sm" onClick={tap(() => setChallengeCompleted((previous) => ({ ...previous, [index]: true })))}>Skip</Button>
-            )}
-          </div>
+      </>
+    );
+  }
+
+  // The microphone stays in the panel at the bottom, so it is always in reach.
+  function renderChallengeDock(step, index, onContinue) {
+    const result = challengeResult[index];
+    const isBusy = pictureMicStarting || challengeRecording || challengeChecking;
+    const status = pictureMicStarting ? 'Starting the microphone…'
+      : challengeRecording ? 'Recording… tap to stop'
+        : challengeChecking ? 'Checking your answer…'
+          : result ? 'Tap the mic to try again' : 'Tap the mic and say it in Arabic';
+    return (
+      <>
+        {speechError && <p className="ui-error" role="alert">{speechError}</p>}
+        {result && <div className={`ui-callout ${result.good ? 'is-success' : 'is-danger'}`} role="status"><p>{result.feedback}</p></div>}
+        {challengeCompleted[index] ? <Button block onClick={onContinue}>Continue</Button> : (
+          <>
+            <p className="ui-lead text-center" role="status">{status}</p>
+            <div className="ui-dock-controls">
+              <span />
+              <MicButton
+                recording={challengeRecording}
+                loading={pictureMicStarting || challengeChecking}
+                seconds={challengeSeconds(step)}
+                onClick={tap(() => (challengeRecording ? stopPictureMic() : startChallengeRecording(index)))}
+              />
+              {!isBusy && <Button variant="ghost" size="sm" className="justify-self-start" onClick={onContinue}>Skip</Button>}
+            </div>
+          </>
         )}
       </>
     );
@@ -6370,8 +6200,8 @@ function App() {
     return ratio >= 0.5 ? 'You used a good number of the words' : 'You used some of the words';
   };
 
-  function renderFeedbackStep(step, index) {
-    if (step.type === 'correction_challenge' || step.type === 'speak_challenge') return renderChallenge(step, index);
+  function renderFeedbackStep(step) {
+    if (step.type === 'correction_challenge' || step.type === 'speak_challenge') return renderChallenge(step);
     if (step.type === 'improvement') {
       return (
         <>
@@ -6482,14 +6312,14 @@ function App() {
                   {speechError && <p className="ui-error" role="alert">{speechError}</p>}
                   {showPictureHint && renderPictureVocabHint()}
                   <p className="ui-lead text-center" role="status">
-                    {pictureRecording ? `Recording… ${formatAudioTime(pictureRecordingTime)} of ${formatAudioTime(PICTURE_MAX_RECORD_SECONDS)}` : 'Describe everything you can see, in Arabic.'}
+                    {pictureRecording ? `Recording… ${formatAudioTime(pictureRecordingTime)} of ${formatAudioTime(PICTURE_MAX_RECORD_SECONDS)}` : pictureMicStarting ? 'Starting the microphone…' : 'Describe everything you can see, in Arabic.'}
                   </p>
                   {pictureRecording && <ProgressBar value={(pictureRecordingTime / PICTURE_MAX_RECORD_SECONDS) * 100} label="Recording time" />}
                   <div className="ui-dock-controls">
                     {pictureVocab.length > 0 ? (
                       <IconButton icon="solar:lightbulb-bolt-bold" label="Useful words" tone={showPictureHint ? 'primary' : undefined} className="is-large" aria-pressed={showPictureHint} onClick={tap(() => setShowPictureHint(!showPictureHint))} />
                     ) : <span />}
-                    <MicButton recording={pictureRecording} onClick={tap(() => (pictureRecording ? stopPictureRecording() : startPictureRecording()))} />
+                    <MicButton recording={pictureRecording} loading={pictureMicStarting} onClick={tap(() => (pictureRecording ? stopPictureMic() : startPictureRecording()))} />
                   </div>
                 </>
               )}
@@ -6514,35 +6344,53 @@ function App() {
 
     if (picturePhase === "feedback") {
       const step = pictureFeedbackSteps[pictureFeedbackIndex];
-      const isFinished = !step;
-      const mustAnswer = step && ['correction_challenge', 'speak_challenge'].includes(step.type) && !challengeCompleted[pictureFeedbackIndex];
+      const isChallenge = ['correction_challenge', 'speak_challenge'].includes(step?.type);
       const rating = pictureScore && { excellent: ['Excellent', 'success'], good: ['Good', 'success'] }[pictureScore] || ['Fair', 'primary'];
+      const nextStep = tap(() => {
+        stopSpeaking();
+        setSpeechError("");
+        setTransitionDirection("forward");
+        setPictureFeedbackIndex(pictureFeedbackIndex + 1);
+      });
+      const actions = !step
+        ? { footer: <Button block onClick={tap(() => setPicturePhase("completed"))}>Done</Button> }
+        : isChallenge
+          ? { dock: renderChallengeDock(step, pictureFeedbackIndex, nextStep) }
+          : { footer: <Button block onClick={nextStep}>Continue</Button> };
       return (
-        <Screen
-          contentKey={`feedback-${pictureFeedbackIndex}`}
-          header={header({ subtitle: 'Your feedback', progress: (pictureFeedbackIndex / Math.max(pictureFeedbackSteps.length, 1)) * 100 })}
-          footer={isFinished
-            ? <Button block onClick={tap(() => setPicturePhase("completed"))}>Done</Button>
-            : <Button block disabled={mustAnswer || challengeChecking || challengeRecording} onClick={tap(() => { setTransitionDirection("forward"); setPictureFeedbackIndex(pictureFeedbackIndex + 1); })}>Continue</Button>}
-        >
-          {isFinished ? (
-            <>
+        <>
+          <Screen
+            contentKey={`feedback-${pictureFeedbackIndex}`}
+            header={header({ subtitle: 'Your feedback', progress: (pictureFeedbackIndex / Math.max(pictureFeedbackSteps.length, 1)) * 100 })}
+            pinned={(
+              <button type="button" className="picture-pin" aria-label="Make the picture bigger" onClick={tap(() => setPictureZoomed(true))}>
+                <img src={lesson.image_url} alt="The picture you described" />
+                <Icon icon="solar:magnifer-zoom-in-linear" aria-hidden="true" />
+              </button>
+            )}
+            {...actions}
+          >
+            {!step ? (
               <StatusMessage icon="solar:cup-star-bold" arabic="أحسنت!" title={pictureScore ? `${rating[0]} work` : 'Good work'} message={pictureVocabStats ? `${vocabUsageLabel(pictureVocabStats.vocabUsed, pictureVocabStats.vocabTotal)}.` : 'You finished today’s feedback.'} />
-              <img src={lesson.image_url} alt="" className="picture-frame is-compact" />
-            </>
-          ) : (
-            <>
-              {pictureFeedbackIndex === 0 && (
-                <>
-                  <img src={lesson.image_url} alt="" className="picture-frame is-compact" />
-                  {pictureScore && <Badge tone={rating[1]} icon="solar:star-bold">{rating[0]}</Badge>}
-                  {pictureTranscript && <div className="ui-callout"><strong>What you said</strong><p dir="rtl" lang="ar">{pictureTranscript}</p></div>}
-                </>
-              )}
-              <div className="ui-card ui-stack">{renderFeedbackStep(step, pictureFeedbackIndex)}</div>
-            </>
+            ) : (
+              <>
+                {pictureFeedbackIndex === 0 && (
+                  <>
+                    {pictureScore && <Badge tone={rating[1]} icon="solar:star-bold">{rating[0]}</Badge>}
+                    {pictureTranscript && <div className="ui-callout"><strong>What you said</strong><p dir="rtl" lang="ar">{pictureTranscript}</p></div>}
+                  </>
+                )}
+                <div className="ui-card ui-stack">{renderFeedbackStep(step)}</div>
+              </>
+            )}
+          </Screen>
+          {pictureZoomed && (
+            <div className="picture-zoom" role="dialog" aria-modal="true" aria-label={lesson.title} onClick={goBack} onKeyDown={(event) => { if (event.key === 'Escape') goBack(); }}>
+              <img src={lesson.image_url} alt="The picture you described" />
+              <IconButton icon="solar:close-circle-linear" label="Close" autoFocus onClick={(event) => { event.stopPropagation(); goBack(); }} />
+            </div>
           )}
-        </Screen>
+        </>
       );
     }
 
