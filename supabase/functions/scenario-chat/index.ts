@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { extractResponseText, generationConfig, vertexUrl } from "../_shared/vertex.ts";
 
 // ---- TTS Audio Cache (server-side, persists across warm requests) ----
 const ttsCache = new Map<string, { audio: string; ts: number }>();
@@ -149,21 +150,10 @@ async function getAccessToken() {
     return { token: cachedToken, projectId: cachedProjectId };
 }
 
-// Extract response text from Gemini response, skipping thinking/reasoning parts
-function extractResponseText(geminiData: any): string | undefined {
-    const parts = geminiData?.candidates?.[0]?.content?.parts;
-    if (!parts) return undefined;
-    // Find the last non-thinking part (response comes after thinking)
-    for (let i = parts.length - 1; i >= 0; i--) {
-        if (!parts[i].thought && parts[i].text) return parts[i].text;
-    }
-    return parts[0]?.text; // fallback
-}
-
-async function callVertexAI(projectId: string, token: string, payload: any, model: string = "gemini-2.5-flash-lite", maxRetries: number = 3) {
+async function callVertexAI(projectId: string, token: string, payload: any, maxRetries: number = 3) {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const geminiRes = await fetch(
-            `https://us-central1-aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/${model}:generateContent`,
+            vertexUrl(projectId),
             {
                 method: "POST",
                 headers: {
@@ -262,10 +252,10 @@ function getDifficultyExample(difficulty: string): string {
     return DIFFICULTY_EXAMPLES[difficulty] || DIFFICULTY_EXAMPLES.intermediate;
 }
 
-function getGenerationParams(difficulty: string): { temperature: number; maxOutputTokens: number } {
-    if (difficulty === "easy") return { temperature: 0.25, maxOutputTokens: 90 };
-    if (difficulty === "advanced") return { temperature: 0.55, maxOutputTokens: 120 };
-    return { temperature: 0.4, maxOutputTokens: 100 };
+function getGenerationParams(difficulty: string) {
+    if (difficulty === "easy") return generationConfig(90);
+    if (difficulty === "advanced") return generationConfig(120);
+    return generationConfig(100);
 }
 
 function buildStreamingSystemPrompt(scenario: typeof SCENARIOS[0], difficulty: string, elapsedTimeSec: number = 0, turnCount: number = 0): string {
@@ -391,7 +381,7 @@ serve(async (req) => {
                 systemInstruction: { parts: [{ text: systemPrompt }] },
                 contents: [{ role: "user", parts: [{ text: "Start the conversation. Greet me in character." }] }],
                 generationConfig: getGenerationParams(diffKey),
-            }, "gemini-2.5-flash-lite");
+            });
 
             const text = (extractResponseText(geminiData) || "").trim();
             if (!text) throw new Error("No response from Gemini");
@@ -406,20 +396,11 @@ serve(async (req) => {
             const scenario = getTodayScenario();
             const { token, projectId } = await getAccessToken();
 
-            // Build conversation history for context
-            const contents: any[] = [];
-            contents.push({ role: "user", parts: [{ text: "Start the conversation. Greet me in character." }] });
-
-            const compressed = compressHistory(conversationHistory);
-            for (const msg of compressed) {
-                const msgRole = msg.role === "ai" ? "model" : "user";
-                const lastTurn = contents[contents.length - 1];
-                if (lastTurn.role === msgRole) {
-                    lastTurn.parts[0].text += "\n" + msg.text;
-                } else {
-                    contents.push({ role: msgRole, parts: [{ text: msg.text }] });
-                }
-            }
+            // Recent turns go in as plain text, not as "model" turns: Gemini 3 can
+            // reject earlier model turns that come back without their thought signature.
+            const recentTurns = compressHistory(conversationHistory)
+                .map((msg) => `${msg.role === "ai" ? "You" : "Student"}: ${msg.text}`)
+                .join("\n");
 
             if (!audioBase64) {
                 throw new Error("No audio provided");
@@ -452,8 +433,8 @@ serve(async (req) => {
                                     { text: 'Transcribe clearly spoken Arabic. Output only the Arabic text, nothing else. If silent/noisy/unclear, output an empty response. Do not guess.' },
                                 ],
                             }],
-                            generationConfig: { temperature: 0.1, maxOutputTokens: 200 },
-                        }, "gemini-2.5-flash-lite");
+                            generationConfig: generationConfig(200),
+                        });
 
                         const transcribeText = extractResponseText(transcribeData);
                         let transcript = (transcribeText || "")
@@ -496,13 +477,7 @@ serve(async (req) => {
                             return;
                         }
 
-                        // Add transcript to conversation context
-                        const lastTurnRole = contents[contents.length - 1].role;
-                        if (lastTurnRole === "user") {
-                            contents[contents.length - 1].parts[0].text += "\n" + transcript;
-                        } else {
-                            contents.push({ role: "user", parts: [{ text: transcript }] });
-                        }
+                        const replyPrompt = `${recentTurns ? `The conversation so far:\n${recentTurns}\n\n` : ""}The student now says:\n${transcript}\n\nReply with only your next line, without a speaker name.`;
 
                         // --- Step 2: Stream Gemini reply (plain Arabic text) ---
                         const diffKey = difficulty || "intermediate";
@@ -511,7 +486,7 @@ serve(async (req) => {
                         let streamRes: Response | null = null;
                         for (let attempt = 0; attempt < 3; attempt++) {
                             streamRes = await fetch(
-                                `https://us-central1-aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/gemini-2.5-flash-lite:streamGenerateContent?alt=sse`,
+                                vertexUrl(projectId, "streamGenerateContent"),
                                 {
                                     method: "POST",
                                     headers: {
@@ -520,7 +495,7 @@ serve(async (req) => {
                                     },
                                     body: JSON.stringify({
                                         systemInstruction: { parts: [{ text: streamSystemPrompt }] },
-                                        contents,
+                                        contents: [{ role: "user", parts: [{ text: replyPrompt }] }],
                                         generationConfig: getGenerationParams(diffKey),
                                     }),
                                 }
@@ -722,8 +697,8 @@ Respond ONLY with valid JSON:
             const helpData = await callVertexAI(projectId, token, {
                 systemInstruction: { parts: [{ text: helpSystemInstruction }] },
                 contents: [{ role: "user", parts: [{ text: helpUserPrompt }] }],
-                generationConfig: { temperature: 0.5, maxOutputTokens: 300, responseMimeType: "application/json" },
-            }, "gemini-2.5-flash-lite");
+                generationConfig: generationConfig(300, { json: true }),
+            });
 
             const helpText = extractResponseText(helpData);
             if (!helpText) throw new Error("No help response");
@@ -775,8 +750,8 @@ Respond ONLY with valid JSON in this exact shape (no markdown, no commentary):
             const runExtract = async (minRequired: number) => {
                 const data = await callVertexAI(projectId, token, {
                     contents: [{ role: "user", parts: [{ text: buildExtractPrompt(minRequired) }] }],
-                    generationConfig: { temperature: 0.4, maxOutputTokens: 900, responseMimeType: "application/json" },
-                }, "gemini-2.5-flash-lite");
+                    generationConfig: generationConfig(900, { json: true }),
+                });
                 const text = extractResponseText(data);
                 try {
                     const parsed = JSON.parse(cleanJson(text));
@@ -944,8 +919,8 @@ Respond ONLY with valid JSON in this exact shape (no markdown, no commentary):
                     role: "user",
                     parts: [{ text: `Translate this Arabic text to English. Return ONLY the English translation, nothing else:\n"${textToTranslate}"` }],
                 }],
-                generationConfig: { temperature: 0.1, maxOutputTokens: 150 },
-            }, "gemini-2.5-flash-lite");
+                generationConfig: generationConfig(150),
+            });
 
             const translation = extractResponseText(transData) || "";
             return new Response(JSON.stringify({ translation: translation.replace(/^["']|["']$/g, '').trim() }), {

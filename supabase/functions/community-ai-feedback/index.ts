@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { extractResponseText, generationConfig, vertexUrl } from "../_shared/vertex.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -157,7 +158,7 @@ serve(async (req) => {
 
     // Call Gemini
     const geminiRes = await fetch(
-      `https://us-central1-aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/gemini-2.5-flash-lite:generateContent`,
+      vertexUrl(projectId),
       {
         method: "POST",
         headers: {
@@ -166,11 +167,7 @@ serve(async (req) => {
         },
         body: JSON.stringify({
           contents: [{ role: "user", parts }],
-          generationConfig: {
-            temperature: 0.3,
-            maxOutputTokens: 220,
-            responseMimeType: "application/json",
-          },
+          generationConfig: generationConfig(220, { json: true }),
         }),
       }
     );
@@ -186,7 +183,7 @@ serve(async (req) => {
     }
 
     const responseText =
-      geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+      extractResponseText(geminiData) || "{}";
 
     let feedback;
     try {

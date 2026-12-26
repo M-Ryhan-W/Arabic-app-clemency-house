@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { extractResponseText, generationConfig, vertexUrl } from "../_shared/vertex.ts";
 
 const corsHeaders = {
     "Access-Control-Allow-Origin": "*",
@@ -102,7 +103,7 @@ serve(async (req) => {
 
         // Call Gemini Flash Lite
         const geminiRes = await fetch(
-            `https://us-central1-aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/gemini-2.5-flash-lite:generateContent`,
+            vertexUrl(projectId),
             {
                 method: "POST",
                 headers: {
@@ -116,10 +117,7 @@ serve(async (req) => {
                             parts: [{ text: `${systemPrompt}\n\nStudent's question: ${question}` }],
                         },
                     ],
-                    generationConfig: {
-                        temperature: 0.3,
-                        maxOutputTokens: 512,
-                    },
+                    generationConfig: generationConfig(512),
                 }),
             }
         );
@@ -136,7 +134,7 @@ serve(async (req) => {
         }
 
         const answer =
-            geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || "Sorry, I couldn't generate a response. Please try again.";
+            extractResponseText(geminiData) || "Sorry, I couldn't generate a response. Please try again.";
 
         return new Response(
             JSON.stringify({ ok: true, answer }),

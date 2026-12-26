@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { extractResponseText, generationConfig, VERTEX_MODEL, vertexUrl } from "../_shared/vertex.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -143,12 +144,11 @@ serve(async (req) => {
     ];
 
     // Gemini call
-    const modelVersion = "gemini-2.5-flash-lite";
     const maxOutputTokens = getMaxOutputTokens(exerciseType, wantFeedback);
-    console.log(`[speech-check] Using model: ${modelVersion}, exerciseType: ${exerciseType}, maxOutputTokens: ${maxOutputTokens}`);
+    console.log(`[speech-check] Using model: ${VERTEX_MODEL}, exerciseType: ${exerciseType}, maxOutputTokens: ${maxOutputTokens}`);
 
     const geminiRes = await fetch(
-      `https://us-central1-aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/${modelVersion}:generateContent`,
+      vertexUrl(projectId),
       {
         method: "POST",
         headers: {
@@ -162,11 +162,7 @@ serve(async (req) => {
               parts,
             },
           ],
-          generationConfig: {
-            temperature: wantFeedback ? 0.3 : 0.1,
-            maxOutputTokens,
-            responseMimeType: "application/json",
-          },
+          generationConfig: generationConfig(maxOutputTokens, { json: true }),
         }),
       }
     );
@@ -195,7 +191,7 @@ serve(async (req) => {
       );
     }
 
-    const responseText = candidate.content.parts?.[0]?.text || "{}";
+    const responseText = extractResponseText(geminiData) || "{}";
     console.log("[speech-check] Response text length:", responseText.length);
 
     let result;
